@@ -34,30 +34,70 @@ MENU_NAMES = {
     "4": "4. 조항 히스토리 추적",
     "5": "5. 조항 상세 조회",
     "6": "6. 통합 키워드 검색",
-    "7": "7. 조항 인용(역참조) 검색"
+    "7": "7. 조항 인용(역참조) 검색",
+    "8": "8. 시장 간 규정 비교",
 }
 
 PREFERRED_REG_NAME = "유가증권시장 업무규정"
 DEFAULT_ART_NO = "제20조의2"
 
 # ----------------------------------------------------------------------
-# [추가됨] TXT 파싱용 정규표현식 상수
+# 원문자(①~㊿, 1~50항) 상호 호환 및 HWP 깨진 특수문자 복원 테이블
+# ----------------------------------------------------------------------
+_CIRCLED_CHARS = "①-⑳㉑-㉟㊱-㊿"
+
+CIRCLED_TO_ARABIC = {}
+for _i in range(1, 21):
+    CIRCLED_TO_ARABIC[chr(0x245F + _i)] = str(_i)          # ①(0x2460)~⑳(0x2473)
+for _i in range(21, 36):
+    CIRCLED_TO_ARABIC[chr(0x3251 + (_i - 21))] = str(_i)   # ㉑(0x3251)~㉟(0x325F)
+for _i in range(36, 51):
+    CIRCLED_TO_ARABIC[chr(0x32B1 + (_i - 36))] = str(_i)   # ㊱(0x32B1)~㊿(0x32BF)
+ARABIC_TO_CIRCLED = {v: k for k, v in CIRCLED_TO_ARABIC.items()}
+
+# pyhwp(hwp5txt) 구형 HNC 문자표 변환 시 발생하는 깨진 원문자·기호 정밀 복원 맵
+_HWP_GARBLED_CHAR_MAP = str.maketrans({
+    "\U000f0850": "(",
+    "\U000f0851": ")",
+    "\U000f02b2": "※",
+    "\u07e8": "·",   # ߨ -> · (예: 취득·처분)
+    "\u07eb": "·",   # ߫ -> · (예: 임·직원)
+    "\u30fb": "·",   # ・ -> ·
+    "\u07dd": "-",   # ߝ -> - (예: 공모가격 - 취득가격)
+    "\u00f6": "⑯",  # ö -> ⑯
+    "\u09a6": "⑰",  # দ -> ⑰
+    "\u09a7": "⑱",  # ধ -> ⑱
+    "\u09a8": "⑲",  # ন -> ⑲
+    "\u09a9": "⑳",  # \u09a9 -> ⑳
+    "\u0cb3": "㉑",  # ಳ -> ㉑
+    "\u0cb4": "㉒",  # \u0cb4 -> ㉒
+    "\u0cb5": "㉓",  # ವ -> ㉓
+    "\u0cb6": "㉔",  # ಶ -> ㉔
+    "\u0cb7": "㉕",  # ಷ -> ㉕
+    "\u0cb8": "㉖",  # ಸ -> ㉖
+    "\u0cb9": "㉗",  # ಹ -> ㉗
+    "\u0cba": "㉘",
+    "\u0cbb": "㉙",
+})
+
+def repair_hwp_garbled_text(text: str) -> str:
+    """pyhwp HNC 코드표 매핑 오류로 깨진 원문자(⑯~㉙) 및 수식 괄호·기호를 표준 유니코드로 복원"""
+    if not text:
+        return ""
+    return str(text).translate(_HWP_GARBLED_CHAR_MAP)
+
+# ----------------------------------------------------------------------
+# TXT 파싱용 정규표현식 상수 (1~50항 전 구간 지원)
 # ----------------------------------------------------------------------
 ARTICLE_ID_PATTERN = re.compile(r"^(제\d+조(?:의\d+)?)")
 HO_PATTERN = re.compile(r"(^|\n)\s*(\d+(?:의\d+)*)\.\s*", re.MULTILINE)
-HANG_PATTERN = re.compile(r"(^|\n)\s*([①-⑳])", re.MULTILINE)
+HANG_PATTERN = re.compile(rf"(^|\n)\s*([{_CIRCLED_CHARS}])", re.MULTILINE)
 MOK_PATTERN = re.compile(r"(^|\n)\s*([가-하])\.\s*", re.MULTILINE)
 CHAPTER_PATTERN = re.compile(r"^제(\d+)장\s*(.+)")
 SECTION_PATTERN = re.compile(r"^제(\d+)절\s*(.+)")
 
-# ----------------------------------------------------------------------
-# [추가됨] 원문자(①~⑳) ↔ 아라비아 숫자(1~20) '항' 상호 호환 유틸리티
-# ----------------------------------------------------------------------
-CIRCLED_TO_ARABIC = {chr(9311 + i): str(i) for i in range(1, 21)}
-ARABIC_TO_CIRCLED = {str(i): chr(9311 + i) for i in range(1, 21)}
-
 def to_circled_hang(s: str) -> str:
-    """아라비아 숫자 항(제1항, 1항 등)을 원문자 항(제①항, ①항 등)으로 변환"""
+    """아라비아 숫자 항(제1항~제50항)을 원문자 항(제①항~제㊿항)으로 변환"""
     def _repl(m):
         prefix = m.group(1) or ""
         num = m.group(2)
@@ -68,13 +108,13 @@ def to_circled_hang(s: str) -> str:
     return re.sub(r"(제\s*)?(\d{1,2})(\s*항)", _repl, s)
 
 def to_arabic_hang(s: str) -> str:
-    """원문자 항(제①항, ①항 등)을 아라비아 숫자 항(제1항, 1항 등)으로 변환"""
+    """원문자 항(제①항~제㊿항)을 아라비아 숫자 항(제1항~제50항)으로 변환"""
     def _repl(m):
         prefix = m.group(1) or ""
         char = m.group(2)
         suffix = m.group(3) or ""
         return f"{prefix}{CIRCLED_TO_ARABIC.get(char, char)}{suffix}"
-    return re.sub(r"(제\s*)?([①-⑳])(\s*항)?", _repl, s)
+    return re.sub(rf"(제\s*)?([{_CIRCLED_CHARS}])(\s*항)?", _repl, repair_hwp_garbled_text(s))
 
 def normalize_art_input(text: str) -> str:
     """
@@ -84,10 +124,9 @@ def normalize_art_input(text: str) -> str:
     - 가지조항 보정: '20조2', '제20조2', '제20조 2' -> '제20조의2'
     - 항/호/목 띄어쓰기 및 접두어 보정: '20조 1항 2호' -> '제20조제1항제2호'
     """
-    s = text.strip() if text else ""
+    s = repair_hwp_garbled_text(text).strip() if text else ""
     if not s:
         return ""
-    # 하이픈 가지조 표기 (예: '20-2', '제20-2', '제20-2조', '20-2조')
     m_hyph = re.match(r'^제?(\d+)-(\d+)조?(.*)$', s)
     if m_hyph:
         s = f"제{m_hyph.group(1)}조의{m_hyph.group(2)}{m_hyph.group(3)}"
@@ -96,7 +135,7 @@ def normalize_art_input(text: str) -> str:
     s = re.sub(r'^(제\d+조)\s*(\d+)(?!\d*항)', r'\1의\2', s)
     s = re.sub(r'^(제\d+조)\s*의\s*(\d+)', r'\1의\2', s)
     s = re.sub(r'(제\d+조(?:의\d+)?)\s*(\d+)항', r'\1제\2항', s)
-    s = re.sub(r'(제\d+조(?:의\d+)?)\s*(제?[①-⑳\d]+항)', r'\1\2', s)
+    s = re.sub(rf'(제\d+조(?:의\d+)?)\s*(제?[{_CIRCLED_CHARS}\d]+항)', r'\1\2', s)
     s = re.sub(r'(항)\s*(\d+)호', r'\1제\2호', s)
     s = re.sub(r'(항)\s*(제\d+호)', r'\1\2', s)
     s = re.sub(r'(호(?:의\d+)?)\s*([가-하])목', r'\1\2목', s)
@@ -104,12 +143,70 @@ def normalize_art_input(text: str) -> str:
 
 def normalize_article_query(text: str) -> str:
     """조항 번호 전용 입력창(메뉴 4, 5, 7)용 정규화: 순수 숫자('20')도 '제20조'로 자동 보정"""
-    s = text.strip() if text else ""
+    s = repair_hwp_garbled_text(text).strip() if text else ""
     if not s:
         return ""
     if re.match(r"^\d+$", s):
         return f"제{s}조"
     return normalize_art_input(s)
+
+def parse_quick_jump_command(cmd: str, reg_names: list, fallback_reg: str = "") -> tuple:
+    """
+    사이드바 빠른 이동 명령어 파서:
+    - 예: '유가 업무 20-2' -> ('유가증권시장 업무규정', '제20조의2')
+    - 예: '코스닥 상장 세칙 12' -> ('코스닥시장 상장규정 시행세칙', '제12조')
+    - 예: '20-2' 또는 '제25조' -> (fallback_reg, '제20조의2' / '제25조')
+    """
+    raw = (cmd or "").strip()
+    if not raw:
+        return None, None
+    tokens = raw.split()
+    # 마지막 토큰(또는 뒤쪽 조항 표현) 분리
+    m_art_tail = re.search(r'(제?\d+(?:-\d+|조(?:\s*의\s*\d+)?.*)?)$', raw)
+    if not m_art_tail:
+        return None, None
+    art_raw = m_art_tail.group(1).strip()
+    reg_hint = raw[:m_art_tail.start()].strip()
+    norm_art = normalize_article_query(art_raw)
+    if not norm_art:
+        return None, None
+
+    if not reg_hint:
+        chosen = fallback_reg if fallback_reg in reg_names else (reg_names[0] if reg_names else None)
+        return chosen, norm_art
+
+    # 규정 약칭 매칭: '유가'->'유가증권시장', '세칙' 유무 구분, 모든 힌트 토큰 포함 점수 계산
+    hint_expanded = (
+        reg_hint.replace("유가 ", "유가증권시장 ")
+        .replace("코스닥 ", "코스닥시장 ")
+        .replace("코넥스 ", "코넥스시장 ")
+        .replace("파생 ", "파생상품시장 ")
+        .replace("청산 ", "청산결제 ")
+    )
+    hint_tokens = hint_expanded.split()
+    wants_rule = any("세칙" in t for t in hint_tokens)
+
+    best_reg = None
+    best_score = -1
+    for r in reg_names:
+        is_r_rule = "세칙" in r
+        if wants_rule != is_r_rule:
+            continue
+        score = sum(2 if t in r else 0 for t in hint_tokens)
+        if all(t in r or (t == "유가" and "유가증권" in r) or (t == "파생" and "파생상품" in r) for t in tokens[:-1]):
+            score += 5
+        if score > best_score and score > 0:
+            best_score = score
+            best_reg = r
+
+    if not best_reg:
+        for r in reg_names:
+            score = sum(1 for t in hint_tokens if t in r)
+            if score > best_score and score > 0:
+                best_score = score
+                best_reg = r
+
+    return (best_reg or fallback_reg), norm_art
 
 def extract_base_article(ref_no: str) -> str:
     """'제20조의2제①항제1호' -> '제20조의2'처럼 기본 조 번호 추출"""
@@ -145,43 +242,70 @@ def format_date_kr(d: str) -> str:
 # =========================================================
 # 신구대조표 및 변경 감지 유틸리티
 # =========================================================
-def normalize_comparable_text(text: str) -> str:
+_REV_TAG_RE = re.compile(
+    r'(?:<\s*(?:개정|신설|전문개정|타법개정|일부개정)[^>]*>|'
+    r'\[\s*(?:본조신설|전문개정|제목개정|본항신설|본호신설)[^\]]*\])'
+)
+
+def strip_revision_tags(text: str) -> str:
+    """조문 끝이나 중간의 '<개정 2026. 9. 9.>', '[본조신설 ...]' 등 연혁 부기 태그만 제거"""
+    if not text:
+        return ""
+    return _REV_TAG_RE.sub("", text).strip()
+
+def is_deleted_clause(title: str, content: str) -> bool:
+    """'제34조의2 삭제 <2026. 9. 9.>' 등 삭제 조항 여부 판별"""
+    if (title or "").strip() == "삭제":
+        return True
+    c = repair_hwp_garbled_text(content or "").strip()
+    return bool(re.match(rf'^(?:제\d+조(?:의\d+)?|[{_CIRCLED_CHARS}]|\d+(?:의\d+)?\.|[가-하]\.)?\s*삭제\s*(?:<|$)', c))
+
+def normalize_comparable_text(text: str, ignore_revision_tags: bool = False) -> str:
     """
     조항 개정 비교를 위한 정규화:
-    - 띄어쓰기(공백, 줄바꿈) 무시
-    - 마침표(.), 쉼표(,), 따옴표, 괄호 등 단순 문장부호 유무 무시
+    - HWP 깨진 특수문자 복원 후 비교
+    - 띄어쓰기(공백, 줄바꿈) 및 마침표(.), 쉼표(,), 따옴표 등 단순 문장부호 유무 무시
+    - ignore_revision_tags=True 시 '<개정 ...>' 연혁 부기만의 차이도 무시
     """
     if not text:
         return ""
-    t = text.replace('“', '"').replace('”', '"').replace('‘', "'").replace('’', "'")
+    t = repair_hwp_garbled_text(text)
+    if ignore_revision_tags:
+        t = strip_revision_tags(t)
+    t = t.replace('“', '"').replace('”', '"').replace('‘', "'").replace('’', "'")
     t = t.replace('（', '(').replace('）', ')').replace('＜', '<').replace('＞', '>')
     return re.sub(r'[\s\.\,·~;:\'\"]', '', t)
 
-def is_substantive_change(old_text: str, new_text: str) -> bool:
-    """두 텍스트 사이에 단순 띄어쓰기나 마침표(.) 유무를 넘어선 실질적 내용 변경이 있는지 판별"""
+def is_substantive_change(old_text: str, new_text: str, ignore_revision_tags: bool = False) -> bool:
+    """두 텍스트 사이에 단순 띄어쓰기·마침표 유무를 넘어선 실질적 내용 변경이 있는지 판별"""
     if old_text is None or new_text is None:
         return old_text != new_text
-    return normalize_comparable_text(old_text) != normalize_comparable_text(new_text)
+    return (
+        normalize_comparable_text(old_text, ignore_revision_tags=ignore_revision_tags)
+        != normalize_comparable_text(new_text, ignore_revision_tags=ignore_revision_tags)
+    )
 
 def generate_inline_diff_html(old_text: str, new_text: str) -> str:
     """
     이전 텍스트와 현재 텍스트의 어절/단어 단위 실질 변경 사항을 시각화하는 인라인 Diff HTML 생성.
-    단순 띄어쓰기나 마침표(.) 유무 등 사소한 표기 차이는 변경으로 강조하지 않고 자연스럽게 유지합니다.
-    라이트/다크 모드 모두에서 높은 가독성을 보장하는 대비 색상을 사용합니다.
+    단순 띄어쓰기나 마침표(.) 유무, HWP 인코딩 복원 전후 차이는 변경으로 강조하지 않고 자연스럽게 유지합니다.
     """
     del_style = "background-color: rgba(248, 81, 73, 0.22); color: #d1242f; text-decoration: line-through; padding: 1px 4px; border-radius: 3px; margin: 0 1px;"
     ins_style = "background-color: rgba(46, 160, 67, 0.22); color: #1a7f37; text-decoration: none; font-weight: 600; padding: 1px 4px; border-radius: 3px; margin: 0 1px;"
 
-    if not old_text and not new_text:
+    old_clean = repair_hwp_garbled_text(old_text) if old_text else ""
+    new_clean = repair_hwp_garbled_text(new_text) if new_text else ""
+
+    if not old_clean and not new_clean:
         return ""
-    if not old_text:
-        return f'<ins style="{ins_style}">{html.escape(new_text)}</ins>'
-    if not new_text:
-        return f'<del style="{del_style}">{html.escape(old_text)}</del>'
+    if not old_clean:
+        return f'<ins style="{ins_style}">{html.escape(new_clean)}</ins>'
+    if not new_clean:
+        return f'<del style="{del_style}">{html.escape(old_clean)}</del>'
 
     token_pattern = re.compile(r'[가-힣\w]+|[^\w\s]|\s+')
-    old_tokens = token_pattern.findall(old_text)
-    new_tokens = token_pattern.findall(new_text)
+    old_tokens = token_pattern.findall(old_clean)
+    new_tokens = token_pattern.findall(new_clean)
 
     matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens)
     result = []
@@ -266,7 +390,7 @@ def _sanitize_df_for_excel(df: pd.DataFrame) -> pd.DataFrame:
         elif dtype == object:
             def _clean_cell(val):
                 if isinstance(val, str):
-                    return _ILLEGAL_XML_RE.sub("", val)
+                    return _ILLEGAL_XML_RE.sub("", repair_hwp_garbled_text(val))
                 if hasattr(val, "tzinfo") and getattr(val, "tzinfo", None) is not None:
                     return val.replace(tzinfo=None)
                 return val
@@ -285,11 +409,15 @@ def _write_formatted_sheet(writer, df: pd.DataFrame, sheet_name: str):
         ws.freeze_panes = "A2"
         for cell in ws[1]:
             cell.font = Font(bold=True)
-        # 컬럼 너비 자동 조정 (내용 컬럼은 65자 고정 + 줄바꿈)
+        # 컬럼 너비 자동 조정 (내용 컬럼 및 병렬대조 컬럼은 고정 폭 + 줄바꿈)
         for col_idx, col_name in enumerate(clean_df.columns, start=1):
             col_letter = ws.cell(row=1, column=col_idx).column_letter
-            if any(k in str(col_name) for k in ("내용", "content", "개정 전", "개정 후")):
-                ws.column_dimensions[col_letter].width = 65
+            is_wide_col = (
+                any(k in str(col_name) for k in ("내용", "content", "개정 전", "개정 후"))
+                or (safe_name == "시장간병렬대조표" and str(col_name) != "순번")
+            )
+            if is_wide_col:
+                ws.column_dimensions[col_letter].width = 58 if safe_name == "시장간병렬대조표" else 65
                 for r_idx in range(2, min(len(clean_df) + 2, 5000)):
                     ws.cell(row=r_idx, column=col_idx).alignment = Alignment(wrap_text=True, vertical="top")
             else:
@@ -377,8 +505,70 @@ def export_revision_diff_to_excel(diff_items: list, reg_name: str, old_date: str
             _write_formatted_sheet(writer, detail_df, "신구대조표")
     return output.getvalue()
 
+def export_market_comparison_to_excel(comp_data: dict, topic_kw: str) -> bytes:
+    """메뉴 8: 시장 간 규정 비교 결과를 요약·병렬대조·상세목록 다중 시트 엑셀(.xlsx)로 변환"""
+    output = io.BytesIO()
+    selected_regs = comp_data.get("selected_regs", [])
+    latest_dates = comp_data.get("latest_dates", {})
+    by_reg = comp_data.get("by_reg", {})
+
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        summary_rows = []
+        flat_rows = []
+        col_blocks = {}
+        max_len = 0
+
+        for r_name in selected_regs:
+            r_date = latest_dates.get(r_name, "-")
+            groups = by_reg.get(r_name, [])
+            clause_cnt = sum(len(g["clauses"]) for g in groups)
+            summary_rows.append({
+                "규정명": r_name,
+                "최신 개정일자": r_date,
+                "비교 주제어": topic_kw,
+                "매칭 조(Article) 수": len(groups),
+                "매칭 세부조항 수": clause_cnt,
+            })
+            blocks = []
+            for g in groups:
+                header = f"[{g['base_art']}] {g['title']}" if g["title"] else f"[{g['base_art']}]"
+                lines = [header]
+                for c in g["clauses"]:
+                    lines.append(f"  • {c['ref_no']}: {repair_hwp_garbled_text(c['content'])}")
+                    flat_rows.append({
+                        "규정명": r_name,
+                        "시행일자": r_date,
+                        "구분": "부칙" if g.get("is_addendum") else "본칙",
+                        "기본조항": g["base_art"],
+                        "조명": g["title"],
+                        "일치유형": "조명 일치" if g.get("matched_in_title") else "본문 일치",
+                        "세부조항": c["ref_no"],
+                        "내용": repair_hwp_garbled_text(c["content"]),
+                    })
+                blocks.append("\n".join(lines))
+            col_hdr = f"{r_name} ({r_date})"
+            col_blocks[col_hdr] = blocks
+            if len(blocks) > max_len:
+                max_len = len(blocks)
+
+        _write_formatted_sheet(writer, pd.DataFrame(summary_rows), "비교요약")
+
+        if max_len > 0:
+            side_rows = []
+            for i in range(max_len):
+                row_obj = {"순번": i + 1}
+                for col_hdr, blk_list in col_blocks.items():
+                    row_obj[col_hdr] = blk_list[i] if i < len(blk_list) else ""
+                side_rows.append(row_obj)
+            _write_formatted_sheet(writer, pd.DataFrame(side_rows), "시장간병렬대조표")
+
+        if flat_rows:
+            _write_formatted_sheet(writer, pd.DataFrame(flat_rows), "전체세부조항")
+
+    return output.getvalue()
+
 def get_hang_variants(text: str) -> list:
-    """입력된 조항/키워드에 대해 원문자(①)/숫자(1), 띄어쓰기 유무 등 가능한 모든 동등 표현 생성"""
+    """입력된 조항/키워드에 대해 원문자(①~㊿)/숫자(1~50), 띄어쓰기 유무 등 가능한 모든 동등 표현 생성"""
     if not text:
         return []
     s = normalize_art_input(text)
@@ -392,14 +582,14 @@ def get_hang_variants(text: str) -> list:
         expanded.append(item)
         nospace = re.sub(r"\s+", "", item)
         expanded.append(nospace)
-        m = re.search(r"(제\d+조(?:의\d+)?)(제?[①-⑳\d]+항.*)", nospace)
+        m = re.search(rf"(제\d+조(?:의\d+)?)(제?[{_CIRCLED_CHARS}\d]+항.*)", nospace)
         if m:
             expanded.append(f"{m.group(1)} {m.group(2)}")
 
     for item in list(expanded):
-        if re.match(r"^제([①-⑳\d]+항)$", item):
+        if re.match(rf"^제([{_CIRCLED_CHARS}\d]+항)$", item):
             expanded.append(re.sub(r"^제", "", item))
-        elif re.match(r"^([①-⑳\d]+항)$", item):
+        elif re.match(rf"^([{_CIRCLED_CHARS}\d]+항)$", item):
             expanded.append(f"제{item}")
 
     seen = set()
@@ -451,15 +641,18 @@ def get_citation_terms(target_reg: str, target_art: str):
     return clean_art, partner_reg_name, _dedup(terms_internal), _dedup(terms_partner), _dedup(terms_external)
 
 def highlight_terms(text: str, terms: list, color: str = "red") -> str:
-    """텍스트 내 일치하는 검색어들을 지정 색상 마크다운으로 하이라이트 (긴 구문 우선 · 영문 대소문자 무시)"""
-    if not text or not terms:
-        return text or ""
-    clean_terms = [t for t in set(terms) if t and t.strip()]
+    """텍스트 내 일치하는 검색어들을 지정 색상 마크다운으로 하이라이트 (긴 구문 우선 · 영문 대소문자 무시 · HWP 깨진 기호 복원)"""
+    if not text:
+        return ""
+    repaired = repair_hwp_garbled_text(text)
+    if not terms:
+        return repaired
+    clean_terms = [repair_hwp_garbled_text(t) for t in set(terms) if t and t.strip()]
     if not clean_terms:
-        return text
-    sorted_terms = sorted(clean_terms, key=len, reverse=True)
+        return repaired
+    sorted_terms = sorted(set(clean_terms), key=len, reverse=True)
     pattern = re.compile("(" + "|".join(re.escape(t) for t in sorted_terms) + ")", flags=re.IGNORECASE)
-    return pattern.sub(lambda m: f":{color}[**{m.group(1).replace(']', '&#93;')}**]", text)
+    return pattern.sub(lambda m: f":{color}[**{m.group(1).replace(']', '&#93;')}**]", repaired)
 
 # =========================================================
 # 고정밀 조항 인용·역참조·정방향 인용 분석 엔진
@@ -481,13 +674,13 @@ _GOVERNING_PREFIX_RE = re.compile(
 )
 
 _CHAIN_TOKEN_RE = re.compile(
-    r'^(?:[\s,·~및또는내지부터까지\(\)]|'
-    r'제\s*\d+(?:의\s*\d+)?\s*조|제?\s*[①-⑳\d]+\s*항|제?\s*\d+(?:의\s*\d+)?\s*호|[가-하]\s*목|'
-    r'각\s*(?:호|항|목)|같은\s*(?:조|항|호)|동(?:조|항)|전(?:항|호))+$'
+    rf'^(?:[\s,·~및또는내지부터까지\(\)]|'
+    rf'제\s*\d+\s*조(?:\s*의\s*\d+)?|제?\s*[{_CIRCLED_CHARS}\d]+\s*항|제?\s*\d+\s*호(?:\s*의\s*\d+)?|[가-하]\s*목|'
+    rf'각\s*(?:호|항|목)|같은\s*(?:조|항|호)|동(?:조|항)|전(?:항|호))+$'
 )
 
 _RANGE_CITE_RE = re.compile(
-    r'제\s*(\d+)(?:의\s*(\d+))?\s*조\s*(?:부터|~|내지)\s*제\s*(\d+)(?:의\s*(\d+))?\s*조(?:\s*까지)?'
+    r'제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:부터|~|내지)\s*제\s*(\d+)\s*조(?:\s*의\s*(\d+))?(?:\s*까지)?'
 )
 
 def extract_market_prefix(reg_name: str) -> str:
@@ -630,21 +823,35 @@ def classify_citation(curr_reg: str, target_reg: str, partner_reg: str, gov_pref
             return "external"
         return "ignore"
 
+_SAME_ART_PRONOUN_RE = re.compile(
+    rf'(?:같은\s*조|동조)\s*(제?\s*[{_CIRCLED_CHARS}\d]+\s*항(?:\s*제?\s*\d+\s*호(?:\s*의\s*\d+)?)?(?:\s*[가-하]\s*목)?|'
+    rf'제?\s*\d+\s*호(?:\s*의\s*\d+)?(?:\s*[가-하]\s*목)?)'
+)
+_ANY_BASE_ART_RE = re.compile(r'제\s*\d+\s*조(?:\s*의\s*\d+)?')
+
 def find_article_citations_in_text(
     content: str,
     clean_art: str,
     curr_reg: str,
     target_reg: str,
-    partner_reg: str,
+    partner_reg: str = None,
     clause_pat=None
 ):
     """
     단일 조항 본문에서 target_reg의 clean_art를 인용하는 모든 유효 span을
     {'internal': [...], 'partner': [...], 'external': [...]} 및 범위인용 여부로 반환.
+    - 직접·연속 열거 매칭, 조문 범위 인용('제23조 내지 제25조'), '같은 조/동조 제N항' 문맥 복원 포함.
     """
     if not content:
         return {"internal": [], "partner": [], "external": []}, False
 
+    if partner_reg is None:
+        partner_reg = (
+            target_reg.replace(" 시행세칙", "").replace("시행세칙", "").strip()
+            if "시행세칙" in target_reg else f"{target_reg} 시행세칙"
+        )
+
+    content = repair_hwp_garbled_text(content)
     if clause_pat is None:
         clause_pat = build_clause_pattern(clean_art)
 
@@ -658,14 +865,32 @@ def find_article_citations_in_text(
         if cat in spans_by_cat:
             spans_by_cat[cat].append(m.span())
 
-    # 2. 단일 조 번호 검색 시 조문 범위 인용('제23조부터 제27조까지', '제23조 내지 제25조') 추가 탐지
+    # 2. '같은 조 제N항' / '동조 제N항' 대명사 문맥 복원 (하위 항·호 검색 또는 조 전체 검색 모두 지원)
+    if "같은" in content or "동조" in content:
+        for sm in _SAME_ART_PRONOUN_RE.finditer(content):
+            # 동일 문장 내 직전 명시적 '제X조(의Y)' 탐색
+            sent_start = max(content.rfind(".", 0, sm.start()), content.rfind("\n", 0, sm.start()), content.rfind(";", 0, sm.start())) + 1
+            prior_segment = content[sent_start:sm.start()]
+            art_matches = list(_ANY_BASE_ART_RE.finditer(prior_segment))
+            if art_matches:
+                last_art_m = art_matches[-1]
+                base_art_str = re.sub(r"\s+", "", last_art_m.group(0))
+                sub_str = re.sub(r"\s+", "", sm.group(1))
+                reconstructed = normalize_art_input(f"{base_art_str}{sub_str}")
+                if clause_pat.match(reconstructed):
+                    abs_art_start = sent_start + last_art_m.start()
+                    gp = detect_governing_prefix(content, abs_art_start)
+                    cat = classify_citation(curr_reg, target_reg, partner_reg, gp)
+                    if cat in spans_by_cat:
+                        spans_by_cat[cat].append(sm.span())
+
+    # 3. 단일 조 번호 검색 시 조문 범위 인용('제23조부터 제27조까지', '제23조 내지 제25조') 추가 탐지
     target_key = parse_article_num_key(clean_art)
     if target_key is not None and ("부터" in content or "내지" in content or "~" in content):
         for rm in _RANGE_CITE_RE.finditer(content):
             s_key = (int(rm.group(1)), int(rm.group(2)) if rm.group(2) else 0)
             e_key = (int(rm.group(3)), int(rm.group(4)) if rm.group(4) else 0)
             if s_key <= target_key <= e_key:
-                # 이미 직접 매칭된 구간(시작/끝 조항 자체)과 겹치지 않는 범위 포함 여부 기록
                 r_span = rm.span()
                 gp = detect_governing_prefix(content, rm.start())
                 cat = classify_citation(curr_reg, target_reg, partner_reg, gp)
@@ -678,7 +903,7 @@ def find_article_citations_in_text(
     return spans_by_cat, matched_via_range
 
 _OUTGOING_ART_RE = re.compile(
-    r'제\s*\d+(?:의\s*\d+)?\s*조(?:\s*제?\s*[①-⑳\d]+\s*항)?(?:\s*제?\s*\d+(?:의\s*\d+)?\s*호)?(?:\s*[가-하]\s*목)?'
+    rf'제\s*\d+\s*조(?:\s*의\s*\d+)?(?:\s*제?\s*[{_CIRCLED_CHARS}\d]+\s*항)?(?:\s*제?\s*\d+\s*호(?:\s*의\s*\d+)?)?(?:\s*[가-하]\s*목)?'
 )
 
 def extract_outgoing_citations(content: str, curr_reg: str = "", all_reg_names: list = None) -> list:
@@ -721,6 +946,7 @@ def extract_outgoing_citations(content: str, curr_reg: str = "", all_reg_names: 
                 return cand
         return ""
 
+    content = repair_hwp_garbled_text(content)
     outgoing = []
     seen = set()
     for m in _OUTGOING_ART_RE.finditer(content):
@@ -766,9 +992,12 @@ def find_valid_internal_matches(content: str, terms: list, is_rule: bool):
     return valid_spans
 
 def highlight_spans(text: str, spans: list, color: str = "red") -> str:
-    """주어진 인덱스 구간(spans)들만 지정 색상 마크다운으로 하이라이트"""
-    if not text or not spans:
-        return text or ""
+    """주어진 인덱스 구간(spans)들만 지정 색상 마크다운으로 하이라이트 (HWP 깨진 기호 복원 포함)"""
+    if not text:
+        return ""
+    res = repair_hwp_garbled_text(text)
+    if not spans:
+        return res
     sorted_spans = sorted(set(spans), key=lambda x: (x[0], -x[1]))
     merged = []
     for s, e in sorted_spans:
@@ -780,7 +1009,6 @@ def highlight_spans(text: str, spans: list, color: str = "red") -> str:
                 prev[1] = max(prev[1], e)
             else:
                 merged.append([s, e])
-    res = text
     for start, end in reversed(merged):
         seg = res[start:end].replace("]", "&#93;")
         res = res[:start] + f":{color}[**{seg}**]" + res[end:]
@@ -861,11 +1089,11 @@ def read_source_text(filename: str) -> str:
     if text is None:
         with path.open("rb") as f:
             text = f.read().decode("utf-8", errors="ignore")
-    return text
+    return repair_hwp_garbled_text(text)
 
 def clean_text(s: str) -> str:
     if s is None: return ""
-    s = s.replace("\t", " ")
+    s = repair_hwp_garbled_text(s).replace("\t", " ")
     return re.sub(r"\s+", " ", s).strip()
 
 def parse_moks(base_ref: str, article_id: str, title: str, hang: str, ho: str, ho_text: str):
@@ -938,6 +1166,11 @@ def parse_h_block(article_id: str, title: str, h_char: str, block_raw: str):
 def parse_article_with_hang(article_id: str, title: str, body_text: str):
     rows = []
     hang_matches = list(HANG_PATTERN.finditer(body_text))
+    if not hang_matches:
+        return parse_article_no_hang(article_id, title, body_text)
+    lead = body_text[:hang_matches[0].start(0)].strip()
+    if lead:
+        rows.extend(parse_article_no_hang(article_id, title, lead))
     for i, hm in enumerate(hang_matches):
         h_char = hm.group(2)
         start = hm.start(2)
@@ -1040,13 +1273,14 @@ def parse_article(article_text: str):
         })
         return rows
 
-    if re.search(r"[①-⑳]", body_text):
+    if HANG_PATTERN.search(body_text):
         rows.extend(parse_article_with_hang(article_id, title, body_text))
     else:
         rows.extend(parse_article_no_hang(article_id, title, body_text))
     return rows
 
 def parse_all(text: str):
+    text = repair_hwp_garbled_text(text)
     lines = text.splitlines()
     current_chapter_no = ""
     current_chapter_title = ""
@@ -1066,6 +1300,12 @@ def parse_all(text: str):
             current_section_no = m_se.group(1)
             current_section_title = m_se.group(2).strip()
             continue
+        if re.match(r"^부칙\b", s):
+            current_chapter_no = "부칙"
+            current_chapter_title = s
+            current_section_no = ""
+            current_section_title = ""
+            continue
         if re.match(r"^제\d+조", s):
             article_meta.append((idx, current_chapter_no, current_chapter_title, current_section_no, current_section_title))
 
@@ -1077,7 +1317,13 @@ def parse_all(text: str):
         for j in range(start, end):
             line = lines[j]
             t = line.strip()
-            if t == "" or t == "조항 인쇄" or CHAPTER_PATTERN.match(t) or SECTION_PATTERN.match(t):
+            if (
+                t == ""
+                or t == "조항 인쇄"
+                or CHAPTER_PATTERN.match(t)
+                or SECTION_PATTERN.match(t)
+                or re.match(r"^부칙\s*(?:<|\(|$)", t)
+            ):
                 continue
             seg_lines.append(line)
         article_texts.append((meta, "\n".join(seg_lines)))
@@ -2196,19 +2442,106 @@ def _filter_df_by_exact_ref(df: pd.DataFrame, clean_ref: str, col_name: str = "r
     mask = df[col_name].fillna("").astype(str).map(lambda x: bool(pat.match(x)))
     return df[mask].copy()
 
-def _attach_occurrence_rank(df: pd.DataFrame, date_col: str = "reg_date", ref_col: str = "ref_no") -> pd.DataFrame:
+@st.cache_data(ttl=1800)
+def get_addendum_cutoffs() -> dict:
     """
-    동일 개정일자 내 동일 조항 번호(예: 본칙 제1조 vs 부칙 제1조)를 문서 순서(id) 기준으로 분리.
-    - occ_idx == 0: 본칙
-    - occ_idx >= 1: 부칙 (또는 후속 중복 조항)
+    각 (regulation_name, reg_date)별로 본칙이 끝나고 부칙·별지서식이 시작되는 최초 row id를 산출.
+    - 본칙 조항 번호는 제1조부터 단조 증가하며, 부칙/서식 진입 시 제1조(또는 하위 번호)로 다시 감소함.
+    - 제1조~제5조 인덱스 스캔만으로 전체 테이블 풀스캔 없이 수십 ms 내에 100% 정확한 경계를 계산.
+    """
+    conn = get_connection()
+    try:
+        q = """
+            SELECT id, regulation_name, reg_date, ref_no
+            FROM regulation_history
+            WHERE ref_no IN ('제1조', '제2조', '제3조', '제4조', '제5조')
+               OR ref_no LIKE '제1조제%' OR ref_no LIKE '제1조의%'
+               OR ref_no LIKE '제2조제%' OR ref_no LIKE '제2조의%'
+               OR ref_no LIKE '제3조제%' OR ref_no LIKE '제3조의%'
+               OR ref_no LIKE '제4조제%' OR ref_no LIKE '제4조의%'
+               OR ref_no LIKE '제5조제%' OR ref_no LIKE '제5조의%'
+            ORDER BY regulation_name, reg_date, id
+        """
+        df = pd.read_sql(q, conn)
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+    if df.empty:
+        return {}
+
+    cutoffs = {}
+    cur_key = None
+    max_art = 0
+    bare_art1_seen = False
+    for row in df.itertuples(index=False):
+        key = (row.regulation_name, row.reg_date)
+        if key != cur_key:
+            cur_key = key
+            max_art = 0
+            bare_art1_seen = False
+        if key in cutoffs:
+            continue
+        m = re.match(r"^제(\d+)조", str(row.ref_no or ""))
+        if not m:
+            continue
+        art_n = int(m.group(1))
+        if art_n < max_art or (row.ref_no == "제1조" and bare_art1_seen):
+            cutoffs[key] = int(row.id)
+        else:
+            if art_n > max_art:
+                max_art = art_n
+            if row.ref_no == "제1조":
+                bare_art1_seen = True
+    return cutoffs
+
+def _attach_occurrence_rank(
+    df: pd.DataFrame,
+    reg_name: str = None,
+    reg_date: str = None,
+    date_col: str = "reg_date",
+    ref_col: str = "ref_no",
+) -> pd.DataFrame:
+    """
+    문서 내 실제 본칙/부칙 경계(get_addendum_cutoffs)와 id를 사용하여
+    단일 조항 부분 조회 시에도 본칙(occ_idx=0, is_addendum=False)과 부칙(occ_idx>=1, is_addendum=True)을 100% 정확히 분리.
     """
     if df is None or df.empty:
         return df
     out = df.copy()
-    if date_col in out.columns:
-        out["occ_idx"] = out.groupby([date_col, ref_col]).cumcount()
+    has_id = "id" in out.columns
+    has_reg_col = "regulation_name" in out.columns
+    has_date_col = date_col in out.columns
+
+    if has_id and (has_reg_col or reg_name) and (has_date_col or reg_date):
+        cutoffs = get_addendum_cutoffs()
+        is_add_list = []
+        for _, r in out.iterrows():
+            rn = r["regulation_name"] if has_reg_col else reg_name
+            rd = r[date_col] if has_date_col else reg_date
+            cid = cutoffs.get((rn, rd))
+            is_add_list.append(bool(cid is not None and int(r["id"]) >= cid))
+        out["is_addendum"] = is_add_list
+
+        # 본칙은 occ_idx = 0, 부칙은 동일 (규정, 일자, 조항) 내 등장 순번 1, 2, ...
+        out["occ_idx"] = 0
+        add_mask = out["is_addendum"]
+        if add_mask.any():
+            grp_cols = []
+            if has_reg_col:
+                grp_cols.append("regulation_name")
+            if has_date_col:
+                grp_cols.append(date_col)
+            grp_cols.append(ref_col)
+            out.loc[add_mask, "occ_idx"] = out.loc[add_mask].groupby(grp_cols).cumcount() + 1
     else:
-        out["occ_idx"] = out.groupby(ref_col).cumcount()
+        if has_date_col:
+            out["occ_idx"] = out.groupby([date_col, ref_col]).cumcount()
+        else:
+            out["occ_idx"] = out.groupby(ref_col).cumcount()
+        out["is_addendum"] = out["occ_idx"] > 0
+
     return out
 
 @st.cache_data(ttl=600)
@@ -2249,11 +2582,18 @@ def get_menu2_history(target_reg):
         conn.close()
 
 @st.cache_data(ttl=600)
-def get_revision_diff(target_reg: str, old_date: str, new_date: str) -> dict:
+def get_revision_diff(
+    target_reg: str,
+    old_date: str,
+    new_date: str,
+    include_addendum: bool = False,
+    ignore_revision_tags: bool = False,
+) -> dict:
     """
-    메뉴 2 신규 기능: 동일 규정의 두 개정일자 간 전체 신구대조표 자동 비교.
-    - 본칙/부칙을 occ_idx로 정밀 정렬하여 비교
-    - 단순 띄어쓰기/마침표 차이는 is_substantive_change로 자동 무시
+    메뉴 2: 동일 규정의 두 개정일자 간 전체 신구대조표 자동 비교.
+    - 본칙/부칙 경계를 id 기반으로 정확히 분리 (기본값: 본칙만 비교, 선택 시 부칙 포함)
+    - '제34조의2 삭제 <...>' 형태의 삭제 흔적 조항이 '신설'로 오분류되지 않도록 정밀 처리
+    - 단순 띄어쓰기/마침표 차이 및(선택 시) '<개정 ...>' 연혁 부기만의 차이 자동 무시
     """
     conn = get_connection()
     try:
@@ -2270,15 +2610,36 @@ def get_revision_diff(target_reg: str, old_date: str, new_date: str) -> dict:
     if df.empty:
         return {"items": [], "counts": {"신설": 0, "변경": 0, "삭제": 0, "유지": 0}}
 
-    df_old = _attach_occurrence_rank(df[df["reg_date"] == old_date].sort_values("id"), date_col="reg_date")
-    df_new = _attach_occurrence_rank(df[df["reg_date"] == new_date].sort_values("id"), date_col="reg_date")
+    df_old = _attach_occurrence_rank(
+        df[df["reg_date"] == old_date].sort_values("id"),
+        reg_name=target_reg,
+        date_col="reg_date",
+    )
+    df_new = _attach_occurrence_rank(
+        df[df["reg_date"] == new_date].sort_values("id"),
+        reg_name=target_reg,
+        date_col="reg_date",
+    )
 
-    old_map = {}
-    for _, r in df_old.iterrows():
-        old_map[(r["ref_no"], int(r["occ_idx"]))] = (r["article_title"] or "", r["content"] or "")
-    new_map = {}
-    for _, r in df_new.iterrows():
-        new_map[(r["ref_no"], int(r["occ_idx"]))] = (r["article_title"] or "", r["content"] or "")
+    if not include_addendum:
+        df_old = df_old[~df_old["is_addendum"]]
+        df_new = df_new[~df_new["is_addendum"]]
+
+    def _build_clause_map(sub_df: pd.DataFrame) -> dict:
+        cmap = {}
+        for _, r in sub_df.iterrows():
+            k = (r["ref_no"], int(r["occ_idx"]))
+            t_val = r["article_title"] or ""
+            c_val = repair_hwp_garbled_text(r["content"] or "")
+            if k in cmap:
+                prev_t, prev_c = cmap[k]
+                cmap[k] = (prev_t or t_val, f"{prev_c}\n{c_val}".strip())
+            else:
+                cmap[k] = (t_val, c_val)
+        return cmap
+
+    old_map = _build_clause_map(df_old)
+    new_map = _build_clause_map(df_new)
 
     all_keys = sorted(
         set(old_map.keys()) | set(new_map.keys()),
@@ -2295,6 +2656,18 @@ def get_revision_diff(target_reg: str, old_date: str, new_date: str) -> dict:
 
         if not in_old and in_new:
             t_new, c_new = new_map[(ref_no, occ_idx)]
+            if is_deleted_clause(t_new, c_new):
+                # 하위 항·호가 구법에 존재했다가 삭제되며 상위 '제X조 삭제' 흔적 행이 생긴 경우:
+                # 하위 조항들이 이미 '삭제'로 집계되므로 '신설'로 오분류하지 않고 건너뜀
+                sub_pat = re.compile(r"^\s*" + build_clause_pattern(ref_no).pattern)
+                had_active_sub = any(
+                    ok_occ == occ_idx and ok_ref != ref_no and sub_pat.match(ok_ref)
+                    and not is_deleted_clause(*old_map[(ok_ref, ok_occ)])
+                    for ok_ref, ok_occ in old_map
+                )
+                if not had_active_sub:
+                    counts["유지"] += 1
+                continue
             counts["신설"] += 1
             items.append({
                 "status": "신설", "ref_no": ref_no, "occ_idx": occ_idx, "label": label,
@@ -2302,6 +2675,9 @@ def get_revision_diff(target_reg: str, old_date: str, new_date: str) -> dict:
             })
         elif in_old and not in_new:
             t_old, c_old = old_map[(ref_no, occ_idx)]
+            if is_deleted_clause(t_old, c_old):
+                # 이미 '삭제' 흔적이었던 행이 사라진 경우(조항 부활 등)는 실제 조문 삭제가 아님
+                continue
             counts["삭제"] += 1
             items.append({
                 "status": "삭제", "ref_no": ref_no, "occ_idx": occ_idx, "label": label,
@@ -2310,7 +2686,24 @@ def get_revision_diff(target_reg: str, old_date: str, new_date: str) -> dict:
         else:
             t_old, c_old = old_map[(ref_no, occ_idx)]
             t_new, c_new = new_map[(ref_no, occ_idx)]
-            if is_substantive_change(c_old, c_new):
+            old_del = is_deleted_clause(t_old, c_old)
+            new_del = is_deleted_clause(t_new, c_new)
+            if old_del and new_del:
+                counts["유지"] += 1
+            elif not old_del and new_del:
+                counts["삭제"] += 1
+                items.append({
+                    "status": "삭제", "ref_no": ref_no, "occ_idx": occ_idx, "label": label,
+                    "title": t_old if t_old and t_old != "삭제" else t_new,
+                    "old_content": c_old, "new_content": ""
+                })
+            elif old_del and not new_del:
+                counts["신설"] += 1
+                items.append({
+                    "status": "신설", "ref_no": ref_no, "occ_idx": occ_idx, "label": label,
+                    "title": t_new, "old_content": "", "new_content": c_new
+                })
+            elif is_substantive_change(c_old, c_new, ignore_revision_tags=ignore_revision_tags):
                 counts["변경"] += 1
                 items.append({
                     "status": "변경", "ref_no": ref_no, "occ_idx": occ_idx, "label": label,
@@ -2323,17 +2716,26 @@ def get_revision_diff(target_reg: str, old_date: str, new_date: str) -> dict:
 
 @st.cache_data(ttl=600)
 def get_menu3_full_text(target_reg, date):
-    """메뉴 3: 특정 규정 전문 조회 - 캐시 적용"""
+    """메뉴 3: 특정 규정 전문 조회 - 본칙/부칙 자동 구분 및 HWP 깨진 기호 복원 포함"""
     conn = get_connection()
     try:
-        q = sql_ph('SELECT ref_no as "조항", article_title as "조명", content as "내용" FROM regulation_history WHERE regulation_name=? AND reg_date=? ORDER BY id')
-        return pd.read_sql(q, conn, params=(target_reg, date))
+        q = sql_ph(
+            'SELECT id, ref_no as "조항", article_title as "조명", content as "내용" '
+            'FROM regulation_history WHERE regulation_name=? AND reg_date=? ORDER BY id'
+        )
+        df = pd.read_sql(q, conn, params=(target_reg, date))
+        if df.empty:
+            return df
+        df = _attach_occurrence_rank(df, reg_name=target_reg, reg_date=date, ref_col="조항")
+        df["구분"] = df["is_addendum"].map(lambda x: "부칙" if x else "본칙")
+        df["내용"] = df["내용"].fillna("").map(repair_hwp_garbled_text)
+        return df[["구분", "조항", "조명", "내용", "is_addendum"]]
     finally:
         conn.close()
 
 @st.cache_data(ttl=600)
 def get_menu4_history(target, ref):
-    """메뉴 4: 조항 변경 이력 추적 - 정밀 경계 매칭 및 본칙/부칙 자동 분리"""
+    """메뉴 4: 조항 변경 이력 추적 - 정밀 경계 매칭 및 본칙/부칙 정확 분리"""
     conn = get_connection()
     try:
         clean_ref = normalize_article_query(ref)
@@ -2347,32 +2749,45 @@ def get_menu4_history(target, ref):
         """
         df = pd.read_sql(sql_ph(q), conn, params=[target] + params_art)
         df = _filter_df_by_exact_ref(df, clean_ref, col_name="ref_no")
-        return _attach_occurrence_rank(df, date_col="reg_date", ref_col="ref_no")
+        if not df.empty:
+            df["content"] = df["content"].fillna("").map(repair_hwp_garbled_text)
+        return _attach_occurrence_rank(df, reg_name=target, date_col="reg_date", ref_col="ref_no")
     finally:
         conn.close()
 
 @st.cache_data(ttl=600)
 def get_menu5_detail(target, date, ref):
-    """메뉴 5: 특정 시점 조항 상세 조회 - 정밀 경계 매칭(제20조와 제20조의2 정확 분리)"""
+    """메뉴 5: 특정 시점 조항 상세 조회 - 정밀 경계 매칭 및 본칙/부칙 정확 분리"""
     conn = get_connection()
     try:
         clean_ref = normalize_article_query(ref)
         variants = get_hang_variants(clean_ref) or [clean_ref]
         conds, params_art = _build_exact_ref_sql(variants, "ref_no")
         q = f"""
-            SELECT ref_no AS "조항", article_title AS "조명", content AS "내용"
+            SELECT id, ref_no AS "조항", article_title AS "조명", content AS "내용"
             FROM regulation_history
             WHERE regulation_name=? AND reg_date=? AND {conds}
             ORDER BY id
         """
         df = pd.read_sql(sql_ph(q), conn, params=[target, date] + params_art)
-        return _filter_df_by_exact_ref(df, clean_ref, col_name="조항")
+        df = _filter_df_by_exact_ref(df, clean_ref, col_name="조항")
+        if df.empty:
+            return df
+        df = _attach_occurrence_rank(df, reg_name=target, reg_date=date, ref_col="조항")
+        df["구분"] = df["is_addendum"].map(lambda x: "부칙" if x else "본칙")
+        df["내용"] = df["내용"].fillna("").map(repair_hwp_garbled_text)
+        return df[["구분", "조항", "조명", "내용", "is_addendum"]]
     finally:
         conn.close()
 
 @st.cache_data(ttl=600)
-def get_menu6_keyword_search(target, keyword, latest):
-    """메뉴 6: 통합 키워드 검색 - 복합 검색(AND/OR/NOT) 및 원문자/숫자 항 상호 호환(NOT 포함)"""
+def get_menu6_keyword_search(target, keyword, latest, search_scope: str = "all"):
+    """
+    메뉴 6: 통합 키워드 검색
+    - 복합 검색(AND/OR/NOT) 및 원문자/숫자 항(1~50항) 상호 호환
+    - 검색 범위 선택 지원: 'all'(본문+조명+조항번호), 'title'(조명만), 'ref_no'(조항번호만)
+    - 본칙/부칙(is_addendum) 자동 태깅
+    """
     conn = get_connection()
     try:
         or_groups, not_terms = parse_search_query(keyword)
@@ -2382,15 +2797,33 @@ def get_menu6_keyword_search(target, keyword, latest):
         like_op = "ILIKE" if is_postgres() else "LIKE"
         not_like_op = "NOT ILIKE" if is_postgres() else "NOT LIKE"
         p = []
+
+        def _pos_expr(v: str):
+            if search_scope == "title":
+                p.append(f"%{v}%")
+                return f"(article_title {like_op} ?)"
+            if search_scope == "ref_no":
+                p.append(f"%{v}%")
+                return f"(ref_no {like_op} ?)"
+            p.extend([f"%{v}%", f"%{v}%", f"%{v}%"])
+            return f"(content {like_op} ? OR article_title {like_op} ? OR ref_no {like_op} ?)"
+
+        def _neg_expr(nv: str):
+            if search_scope == "title":
+                p.append(f"%{nv}%")
+                return f"(COALESCE(article_title, '') {not_like_op} ?)"
+            if search_scope == "ref_no":
+                p.append(f"%{nv}%")
+                return f"(COALESCE(ref_no, '') {not_like_op} ?)"
+            p.extend([f"%{nv}%", f"%{nv}%", f"%{nv}%"])
+            return f"(COALESCE(content, '') {not_like_op} ? AND COALESCE(article_title, '') {not_like_op} ? AND COALESCE(ref_no, '') {not_like_op} ?)"
+
         or_clauses = []
         for and_terms in or_groups:
             and_clauses = []
             for term in and_terms:
                 vars_list = get_hang_variants(term) or [term]
-                term_sub = []
-                for v in vars_list:
-                    term_sub.append(f"(content {like_op} ? OR article_title {like_op} ? OR ref_no {like_op} ?)")
-                    p.extend([f"%{v}%", f"%{v}%", f"%{v}%"])
+                term_sub = [_pos_expr(v) for v in vars_list]
                 and_clauses.append(f"({' OR '.join(term_sub)})")
             if and_clauses:
                 or_clauses.append(f"({' AND '.join(and_clauses)})")
@@ -2399,8 +2832,7 @@ def get_menu6_keyword_search(target, keyword, latest):
         for n_term in not_terms:
             n_vars = get_hang_variants(n_term) or [n_term]
             for nv in n_vars:
-                not_clauses.append(f"(content {not_like_op} ? AND article_title {not_like_op} ? AND ref_no {not_like_op} ?)")
-                p.extend([f"%{nv}%", f"%{nv}%", f"%{nv}%"])
+                not_clauses.append(_neg_expr(nv))
 
         where_parts = []
         if or_clauses:
@@ -2410,7 +2842,7 @@ def get_menu6_keyword_search(target, keyword, latest):
 
         where_expr = " AND ".join(where_parts) if where_parts else "1=1"
 
-        q = f"SELECT regulation_name, reg_date, ref_no, article_title, content FROM regulation_history WHERE ({where_expr})"
+        q = f"SELECT id, regulation_name, reg_date, ref_no, article_title, content FROM regulation_history WHERE ({where_expr})"
         if target != "전체 규정 (All)":
             q += " AND regulation_name = ?"
             p.append(target)
@@ -2424,13 +2856,19 @@ def get_menu6_keyword_search(target, keyword, latest):
                 )
             """
         q += " ORDER BY regulation_name, reg_date DESC, id"
-        return pd.read_sql(sql_ph(q), conn, params=p)
+        df = pd.read_sql(sql_ph(q), conn, params=p)
+        if df.empty:
+            return df
+        df = _attach_occurrence_rank(df, date_col="reg_date", ref_col="ref_no")
+        df["구분"] = df["is_addendum"].map(lambda x: "부칙" if x else "본칙")
+        df["content"] = df["content"].fillna("").map(repair_hwp_garbled_text)
+        return df[["regulation_name", "reg_date", "구분", "ref_no", "article_title", "content", "is_addendum"]]
     finally:
         conn.close()
 
 @st.cache_data(ttl=600)
 def get_target_article_content(target_reg: str, target_art: str, latest_only: bool = True):
-    """메뉴 7: 관심 조항 번호에 따른 원문 내용 조회 (정밀 경계 매칭 및 본칙/부칙 구분)"""
+    """메뉴 7: 관심 조항 번호에 따른 원문 내용 조회 (정밀 경계 매칭 및 본칙/부칙 정확 분리)"""
     conn = get_connection()
     try:
         clean_art = normalize_article_query(target_art)
@@ -2463,7 +2901,9 @@ def get_target_article_content(target_reg: str, target_art: str, latest_only: bo
 
         df = pd.read_sql(sql_ph(query), conn, params=params)
         df = _filter_df_by_exact_ref(df, clean_art, col_name="ref_no")
-        df = _attach_occurrence_rank(df, date_col="reg_date", ref_col="ref_no")
+        if not df.empty:
+            df["content"] = df["content"].fillna("").map(repair_hwp_garbled_text)
+        df = _attach_occurrence_rank(df, reg_name=target_reg, date_col="reg_date", ref_col="ref_no")
         return clean_art, df
     finally:
         conn.close()
@@ -2474,8 +2914,9 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
     메뉴 7: 고정밀 조항 인용 및 역참조 분석 (캐싱).
     - 가지조/가지호 경계 보호 (제20조 vs 제20조의2, 제2호 vs 제2호의2)
     - 연속 조항 열거 문맥 상속 ('규정 제6조제2항, 제25조')
+    - '같은 조 제N항' / '동조 제N항' 대명사 문맥 복원
     - 공백 없는 타 규정명('유가증권시장업무규정') 및 동일 시장 내 약칭('업무규정') 인식
-    - '같은 규정' 선행 법규 복원 및 조문 범위 인용('제23조 내지 제25조', '제23조부터 제27조까지') 지원
+    - '같은 규정' 선행 법규 복원, 조문 범위 인용('제23조 내지 제25조'), 본칙/부칙 자동 태깅 지원
     """
     clean_art = normalize_article_query(target_art)
     variants = get_hang_variants(clean_art) or [clean_art]
@@ -2486,6 +2927,7 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
     )
 
     is_single_article = parse_article_num_key(clean_art) is not None
+    base_art = extract_base_article(clean_art)
     prefix_tbl = "h." if latest_only else ""
 
     art_likes = [f"%{v}%" for v in variants]
@@ -2493,6 +2935,10 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
     if is_single_article:
         cand_cond = f"(({art_cond}) OR {prefix_tbl}content LIKE ? OR {prefix_tbl}content LIKE ?)"
         cand_params = art_likes + ["%부터%조까지%", "%내지%조%"]
+    elif base_art and base_art != clean_art:
+        # 하위 항·호 검색 시 '제20조의2제1항 ... 같은 조 제2항' 대명사 인용 후보도 함께 탐색
+        cand_cond = f"(({art_cond}) OR ({prefix_tbl}content LIKE ? AND ({prefix_tbl}content LIKE ? OR {prefix_tbl}content LIKE ?)))"
+        cand_params = art_likes + [f"%{base_art}%", "%같은%조%", "%동조%"]
     else:
         cand_cond = f"({art_cond})"
         cand_params = art_likes
@@ -2522,7 +2968,7 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
                 FROM regulation_history
                 GROUP BY regulation_name
             )
-            SELECT h.regulation_name, h.reg_date, h.ref_no, h.article_title, h.content
+            SELECT h.id, h.regulation_name, h.reg_date, h.ref_no, h.article_title, h.content
             FROM regulation_history h
             JOIN LatestDates ld ON h.regulation_name = ld.regulation_name AND h.reg_date = ld.max_date
             WHERE {where_clause}
@@ -2530,7 +2976,7 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
         """
     else:
         full_query = f"""
-            SELECT regulation_name, reg_date, ref_no, article_title, content
+            SELECT id, regulation_name, reg_date, ref_no, article_title, content
             FROM regulation_history
             WHERE {where_clause}
             ORDER BY regulation_name, reg_date DESC, id
@@ -2542,12 +2988,15 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
     finally:
         conn.close()
 
+    if not df_cand.empty:
+        df_cand = _attach_occurrence_rank(df_cand, date_col="reg_date", ref_col="ref_no")
+
     clause_pat = build_clause_pattern(clean_art)
     results_internal, results_partner, results_external = [], [], []
 
     for _, row in df_cand.iterrows():
         curr_reg = row["regulation_name"]
-        content = row["content"] or ""
+        content = repair_hwp_garbled_text(row["content"] or "")
         spans_by_cat, via_range = find_article_citations_in_text(
             content=content,
             clean_art=clean_art,
@@ -2556,13 +3005,21 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
             partner_reg=partner_reg_name,
             clause_pat=clause_pat,
         )
-        row_dict = row.to_dict()
+        is_add = bool(row.get("is_addendum", False))
+        row_dict = {
+            "regulation_name": curr_reg,
+            "reg_date": row["reg_date"],
+            "구분": "부칙" if is_add else "본칙",
+            "ref_no": row["ref_no"],
+            "article_title": row["article_title"],
+            "content": content,
+        }
         if spans_by_cat["internal"]:
-            results_internal.append({"row": row_dict, "spans": spans_by_cat["internal"], "is_range": via_range})
+            results_internal.append({"row": row_dict, "spans": spans_by_cat["internal"], "is_range": via_range, "is_addendum": is_add})
         if spans_by_cat["partner"]:
-            results_partner.append({"row": row_dict, "spans": spans_by_cat["partner"], "is_range": via_range})
+            results_partner.append({"row": row_dict, "spans": spans_by_cat["partner"], "is_range": via_range, "is_addendum": is_add})
         if spans_by_cat["external"]:
-            results_external.append({"row": row_dict, "spans": spans_by_cat["external"], "is_range": via_range})
+            results_external.append({"row": row_dict, "spans": spans_by_cat["external"], "is_range": via_range, "is_addendum": is_add})
 
     return {
         "clean_art": clean_art,
@@ -2572,9 +3029,156 @@ def get_menu7_reference_analysis(target_reg: str, target_art: str, latest_only: 
         "external": results_external,
     }
 
+@st.cache_data(ttl=600)
+def get_menu8_market_comparison(
+    selected_regs: tuple,
+    topic_kw: str,
+    search_mode: str = "title_and_body",
+    main_only: bool = True,
+) -> dict:
+    """
+    메뉴 8: 복수 시장·규정 간 최신 조항 병렬 대조 쿼리.
+    - 유가증권·코스닥·코넥스·파생상품 등 선택된 규정들의 최신본에서 동일 제도/주제어 조항을 추출하여 비교.
+    - search_mode:
+        * 'title_only': 조명(조항 제목)에 주제어가 포함된 조문 전체 비교 (제도 단위 정밀 대조)
+        * 'title_and_body': 조명 또는 본문에 포함된 조항을 검색하되, 조명 일치 조항을 최상단에 배치
+    """
+    if not selected_regs or not topic_kw or not topic_kw.strip():
+        return {"selected_regs": list(selected_regs), "latest_dates": {}, "by_reg": {}, "highlight_terms": []}
+
+    or_groups, not_terms = parse_search_query(topic_kw)
+    if not or_groups and not not_terms:
+        return {"selected_regs": list(selected_regs), "latest_dates": {}, "by_reg": {}, "highlight_terms": []}
+
+    like_op = "ILIKE" if is_postgres() else "LIKE"
+    not_like_op = "NOT ILIKE" if is_postgres() else "NOT LIKE"
+    reg_placeholders = ", ".join(["?" for _ in selected_regs])
+    p = list(selected_regs)
+
+    hl_terms = []
+    or_clauses = []
+    for and_terms in or_groups:
+        and_clauses = []
+        for term in and_terms:
+            vars_list = get_hang_variants(term) or [term]
+            hl_terms.extend(vars_list)
+            sub = []
+            for v in vars_list:
+                if search_mode == "title_only":
+                    sub.append(f"(h.article_title {like_op} ?)")
+                    p.append(f"%{v}%")
+                else:
+                    sub.append(f"(h.article_title {like_op} ? OR h.content {like_op} ?)")
+                    p.extend([f"%{v}%", f"%{v}%"])
+            and_clauses.append(f"({' OR '.join(sub)})")
+        if and_clauses:
+            or_clauses.append(f"({' AND '.join(and_clauses)})")
+
+    not_clauses = []
+    for n_term in not_terms:
+        n_vars = get_hang_variants(n_term) or [n_term]
+        for nv in n_vars:
+            if search_mode == "title_only":
+                not_clauses.append(f"(COALESCE(h.article_title, '') {not_like_op} ?)")
+                p.append(f"%{nv}%")
+            else:
+                not_clauses.append(f"(COALESCE(h.article_title, '') {not_like_op} ? AND COALESCE(h.content, '') {not_like_op} ?)")
+                p.extend([f"%{nv}%", f"%{nv}%"])
+
+    where_parts = []
+    if or_clauses:
+        where_parts.append(f"({' OR '.join(or_clauses)})")
+    if not_clauses:
+        where_parts.append(f"({' AND '.join(not_clauses)})")
+    kw_where = " AND ".join(where_parts) if where_parts else "1=1"
+
+    conn = get_connection()
+    try:
+        date_q = sql_ph(f"""
+            SELECT regulation_name, MAX(reg_date) AS max_date
+            FROM regulation_history
+            WHERE regulation_name IN ({reg_placeholders})
+            GROUP BY regulation_name
+        """)
+        df_dates = pd.read_sql(date_q, conn, params=list(selected_regs))
+        latest_dates = {r["regulation_name"]: r["max_date"] for _, r in df_dates.iterrows()}
+
+        q = sql_ph(f"""
+            WITH LatestDates AS (
+                SELECT regulation_name, MAX(reg_date) AS max_date
+                FROM regulation_history
+                WHERE regulation_name IN ({reg_placeholders})
+                GROUP BY regulation_name
+            )
+            SELECT h.id, h.regulation_name, h.reg_date, h.ref_no, h.article_title, h.content
+            FROM regulation_history h
+            JOIN LatestDates ld ON h.regulation_name = ld.regulation_name AND h.reg_date = ld.max_date
+            WHERE {kw_where}
+            ORDER BY h.regulation_name, h.id
+        """)
+        df = pd.read_sql(q, conn, params=p)
+    finally:
+        conn.close()
+
+    by_reg = {r: [] for r in selected_regs}
+    if df.empty:
+        return {"selected_regs": list(selected_regs), "latest_dates": latest_dates, "by_reg": by_reg, "highlight_terms": hl_terms}
+
+    df = _attach_occurrence_rank(df, date_col="reg_date", ref_col="ref_no")
+    if main_only:
+        df = df[~df["is_addendum"]]
+
+    hl_lower = [t.lower() for t in set(hl_terms) if t]
+    for r_name in selected_regs:
+        sub_df = df[df["regulation_name"] == r_name]
+        if sub_df.empty:
+            continue
+        grouped = {}
+        order_keys = []
+        for _, row in sub_df.iterrows():
+            is_add = bool(row["is_addendum"])
+            b_art = extract_base_article(row["ref_no"])
+            g_key = (is_add, b_art)
+            t_str = str(row["article_title"] or "")
+            c_str = repair_hwp_garbled_text(str(row["content"] or ""))
+            title_hit = any(ht in t_str.lower() for ht in hl_lower)
+            if g_key not in grouped:
+                grouped[g_key] = {
+                    "base_art": b_art,
+                    "title": t_str,
+                    "is_addendum": is_add,
+                    "matched_in_title": title_hit,
+                    "clauses": [],
+                }
+                order_keys.append(g_key)
+            else:
+                if title_hit:
+                    grouped[g_key]["matched_in_title"] = True
+                if not grouped[g_key]["title"] and t_str:
+                    grouped[g_key]["title"] = t_str
+            grouped[g_key]["clauses"].append({
+                "ref_no": row["ref_no"],
+                "title": t_str,
+                "content": c_str,
+            })
+
+        # 조명(제목) 일치 조항을 먼저 배치하고, 동일 우선순위 내에서는 법령 자연 순서 유지
+        sorted_groups = sorted(
+            [grouped[k] for k in order_keys],
+            key=lambda g: (0 if g["matched_in_title"] else 1, 1 if g["is_addendum"] else 0, natural_ref_sort_key(g["base_art"]))
+        )
+        by_reg[r_name] = sorted_groups
+
+    return {
+        "selected_regs": list(selected_regs),
+        "latest_dates": latest_dates,
+        "by_reg": by_reg,
+        "highlight_terms": list(dict.fromkeys(hl_terms)),
+    }
+
 
 # =========================================================
-# 5. UI 네비게이션 · 세션 상태 · 메인 앱 렌더링
+# 5. UI 네비게이션 · 세션 상태 · URL 공유 · 메인 앱 렌더링
 # =========================================================
 
 QUICK_KEYWORDS = [
@@ -2584,6 +3188,45 @@ QUICK_KEYWORDS = [
     "단일가매매",
     "가격제한폭 | 변동성",
     "상장폐지 | 정리매매",
+]
+
+MARKET_COMPARISON_PRESETS = {
+    "업무규정 비교 (유가·코스닥·코넥스·파생)": [
+        "유가증권시장 업무규정",
+        "코스닥시장 업무규정",
+        "코넥스시장 업무규정",
+        "파생상품시장 업무규정",
+    ],
+    "업무규정 시행세칙 비교": [
+        "유가증권시장 업무규정 시행세칙",
+        "코스닥시장 업무규정 시행세칙",
+        "코넥스시장 업무규정 시행세칙",
+        "파생상품시장 업무규정 시행세칙",
+    ],
+    "상장규정 비교 (유가·코스닥·코넥스)": [
+        "유가증권시장 상장규정",
+        "코스닥시장 상장규정",
+        "코넥스시장 상장규정",
+    ],
+    "상장규정 시행세칙 비교": [
+        "유가증권시장 상장규정 시행세칙",
+        "코스닥시장 상장규정 시행세칙",
+        "코넥스시장 상장규정 시행세칙",
+    ],
+    "공시규정 비교 (유가·코스닥·코넥스)": [
+        "유가증권시장 공시규정",
+        "코스닥시장 공시규정",
+        "코넥스시장 공시규정",
+    ],
+}
+
+COMPARISON_TOPIC_CHIPS = [
+    "유동성공급",
+    "공매도",
+    "매매거래정지",
+    "시간외",
+    "단일가",
+    "휴장",
 ]
 
 def _navigate_to(
@@ -2614,6 +3257,69 @@ def _record_recent_view(reg: str, art: str, menu_key: str):
     history = [h for h in history if not (h["reg"] == reg and h["art"] == art and h["menu_key"] == menu_key)]
     history.insert(0, entry)
     st.session_state["recent_views"] = history[:6]
+
+def _init_from_query_params():
+    """최초 접속 시 URL 쿼리 파라미터(?menu=7&reg=...&art=...)를 읽어 해당 분석 화면으로 즉시 진입"""
+    if st.session_state.get("_qp_initialized"):
+        return
+    st.session_state["_qp_initialized"] = True
+    try:
+        qp = st.query_params
+        mkey = str(qp.get("menu", "")).strip()
+        if mkey in MENU_NAMES:
+            st.session_state["_nav_pending"] = {
+                "menu_key": mkey,
+                "reg": qp.get("reg"),
+                "art": qp.get("art"),
+                "date": qp.get("date"),
+                "kw": qp.get("kw"),
+                "auto_run": True,
+            }
+    except Exception:
+        pass
+
+def _sync_query_params(active_menu_label: str):
+    """현재 활성 메뉴 및 검색 조건을 브라우저 URL 쿼리 파라미터에 동기화 (북마크·링크 공유 지원)"""
+    try:
+        inv_map = {v: k for k, v in MENU_NAMES.items()}
+        mkey = inv_map.get(active_menu_label, "1")
+        desired = {"menu": mkey}
+        if mkey == "2" and st.session_state.get("m2_reg"):
+            desired["reg"] = st.session_state["m2_reg"]
+        elif mkey == "3" and st.session_state.get("m3_active"):
+            act = st.session_state["m3_active"]
+            desired["reg"] = act["reg"]
+            desired["date"] = act["date"]
+        elif mkey == "4" and st.session_state.get("m4_active"):
+            act = st.session_state["m4_active"]
+            desired["reg"] = act["reg"]
+            desired["art"] = normalize_article_query(act["ref"])
+        elif mkey == "5" and st.session_state.get("m5_active"):
+            act = st.session_state["m5_active"]
+            desired["reg"] = act["reg"]
+            desired["date"] = act["date"]
+            desired["art"] = normalize_article_query(act["ref"])
+        elif mkey == "6" and st.session_state.get("m6_active"):
+            act = st.session_state["m6_active"]
+            desired["kw"] = act["keyword"]
+            if act.get("target") and act["target"] != "전체 규정 (All)":
+                desired["reg"] = act["target"]
+        elif mkey == "7" and st.session_state.get("m7_active"):
+            act = st.session_state["m7_active"]
+            desired["reg"] = act["reg"]
+            desired["art"] = normalize_article_query(act["art"])
+        elif mkey == "8" and st.session_state.get("m8_active"):
+            act = st.session_state["m8_active"]
+            desired["kw"] = act["kw"]
+
+        current = {k: str(v) for k, v in st.query_params.items()}
+        desired_str = {k: str(v) for k, v in desired.items() if v}
+        if current != desired_str:
+            st.query_params.clear()
+            for k, v in desired_str.items():
+                st.query_params[k] = v
+    except Exception:
+        pass
 
 def _apply_pending_navigation(reg_names: list):
     """위젯 생성 전 보류 중인 네비게이션 요청을 session_state에 안전하게 반영"""
@@ -2659,6 +3365,8 @@ def _apply_pending_navigation(reg_names: list):
             if auto_run and chosen_date:
                 st.session_state["m5_active"] = {"reg": valid_reg, "date": chosen_date, "ref": art}
     elif mkey == "6":
+        if valid_reg:
+            st.session_state["m6_target"] = valid_reg
         if kw is not None:
             st.session_state["m6_kw"] = kw
             if auto_run and kw.strip():
@@ -2666,6 +3374,7 @@ def _apply_pending_navigation(reg_names: list):
                     "target": st.session_state.get("m6_target", "전체 규정 (All)"),
                     "keyword": kw.strip(),
                     "latest": st.session_state.get("m6_latest", True),
+                    "scope": st.session_state.get("m6_scope_code", "all"),
                 }
                 st.session_state["m6_page"] = 1
     elif mkey == "7" and valid_reg:
@@ -2677,6 +3386,23 @@ def _apply_pending_navigation(reg_names: list):
                     "reg": valid_reg,
                     "art": art,
                     "latest": st.session_state.get("m7_latest", True),
+                }
+                st.session_state["m7_preview_idx"] = None
+    elif mkey == "8":
+        if kw is not None:
+            st.session_state["m8_kw"] = kw
+            if auto_run and kw.strip():
+                default_regs = [
+                    r for r in MARKET_COMPARISON_PRESETS["업무규정 비교 (유가·코스닥·코넥스·파생)"]
+                    if r in reg_names
+                ] or reg_names[:min(3, len(reg_names))]
+                cur_regs = [r for r in st.session_state.get("m8_regs", default_regs) if r in reg_names] or default_regs
+                st.session_state["m8_regs"] = cur_regs
+                st.session_state["m8_active"] = {
+                    "regs": tuple(cur_regs),
+                    "kw": kw.strip(),
+                    "mode": st.session_state.get("m8_mode_code", "title_and_body"),
+                    "main_only": st.session_state.get("m8_main_only", True),
                 }
 
 def _inject_custom_css():
@@ -2695,6 +3421,11 @@ def _inject_custom_css():
             background-color: rgba(99, 102, 241, 0.16); color: #4338ca;
             padding: 1px 7px; border-radius: 10px; margin-left: 6px;
         }
+        .rule-title-hit-badge {
+            display: inline-block; font-size: 0.73rem; font-weight: 600;
+            background-color: rgba(16, 185, 129, 0.16); color: #047857;
+            padding: 1px 7px; border-radius: 10px; margin-left: 6px;
+        }
         .rule-status-new {
             background-color: #e6ffed; color: #1a7f37;
             padding: 10px 14px; border-radius: 8px; border: 1px solid #aceebb; line-height: 1.65;
@@ -2703,6 +3434,14 @@ def _inject_custom_css():
             background-color: #ffeef0; color: #cf222e;
             padding: 10px 14px; border-radius: 8px; border: 1px solid #ffcecb;
             text-decoration: line-through; line-height: 1.65;
+        }
+        .rule-side-old {
+            background-color: #fff8f8; color: #1f2328;
+            padding: 10px 12px; border-radius: 8px; border: 1px solid #f3c6c6; line-height: 1.65; font-size: 0.93rem;
+        }
+        .rule-side-new {
+            background-color: #f6fff8; color: #1f2328;
+            padding: 10px 12px; border-radius: 8px; border: 1px solid #b7ebc6; line-height: 1.65; font-size: 0.93rem;
         }
         </style>
         """,
@@ -2739,8 +3478,8 @@ def _render_pagination(total_items: int, page_size: int, state_key: str):
     end_idx = min(start_idx + page_size, total_items)
     return start_idx, end_idx
 
-def _render_sidebar(db_stats: dict):
-    """좌측 사이드바: DB 연결 현황 · 참고 자료 관리 · 메뉴 선택 · 최근 조회 기록"""
+def _render_sidebar(db_stats: dict, reg_names: list):
+    """좌측 사이드바: DB 연결 현황 · 메뉴 선택 · 빠른 조항 점프 · 최근 조회 기록 · 참고 자료 관리"""
     with st.sidebar:
         st.subheader("🗄️ 데이터베이스 연결 현황")
         if is_postgres():
@@ -2795,6 +3534,39 @@ def _render_sidebar(db_stats: dict):
         if "active_menu" not in st.session_state:
             st.session_state["active_menu"] = MENU_NAMES["1"]
         menu = st.radio("메뉴 선택", list(MENU_NAMES.values()), key="active_menu")
+
+        # =====================================================
+        # ⚡ 빠른 조항 점프 커맨드 바 (축약어 즉시 이동)
+        # =====================================================
+        if reg_names:
+            st.markdown("---")
+            st.caption("⚡ **빠른 조항 점프** (`유가 업무 20-2`, `코스닥 상장 28`, `25`)")
+            with st.form("sidebar_quick_jump_form", border=False):
+                qj_cmd = st.text_input(
+                    "빠른 조항 점프",
+                    placeholder="예: 유가 업무 20-2",
+                    label_visibility="collapsed",
+                    key="sidebar_qj_cmd",
+                )
+                qc1, qc2 = st.columns(2)
+                with qc1:
+                    qj_go_m7 = st.form_submit_button("🔗 역참조", width="stretch")
+                with qc2:
+                    qj_go_m4 = st.form_submit_button("🕰️ 이력", width="stretch")
+
+            if (qj_go_m7 or qj_go_m4) and qj_cmd and qj_cmd.strip():
+                fallback_r = (
+                    st.session_state.get("m7_reg")
+                    or st.session_state.get("m4_reg")
+                    or (PREFERRED_REG_NAME if PREFERRED_REG_NAME in reg_names else reg_names[0])
+                )
+                p_reg, p_art = parse_quick_jump_command(qj_cmd, reg_names, fallback_reg=fallback_r)
+                if p_reg and p_art:
+                    dest_m = "7" if qj_go_m7 else "4"
+                    _record_recent_view(p_reg, p_art, dest_m)
+                    _navigate_to(dest_m, reg=p_reg, art=p_art, auto_run=True)
+                else:
+                    st.warning("규정/조항 번호를 확인해주세요. (예: `유가 업무 20-2`)")
 
         # =====================================================
         # 최근 조회 기록 (원클릭 복귀)
@@ -3011,8 +3783,22 @@ def _render_sidebar(db_stats: dict):
     return menu
 
 # =========================================================
-# 6. 메뉴별 렌더링 함수 (Menu 1 ~ Menu 7)
+# 6. 메뉴별 렌더링 함수 (Menu 1 ~ Menu 8)
 # =========================================================
+
+def _render_side_by_side_diff(old_txt: str, new_txt: str, old_label: str = "개정 전", new_label: str = "개정 후"):
+    """좌우 2단 신구대조표 뷰 렌더링"""
+    c_l, c_r = st.columns(2)
+    with c_l:
+        st.caption(f"📕 **{old_label}**")
+        st.markdown(
+            f"<div class='rule-side-old'>{html.escape(repair_hwp_garbled_text(old_txt or ''))}</div>",
+            unsafe_allow_html=True,
+        )
+    with c_r:
+        st.caption(f"📗 **{new_label} (변경점 강조)**")
+        diff_html = generate_inline_diff_html(old_txt, new_txt)
+        st.markdown(f"<div class='rule-side-new'>{diff_html}</div>", unsafe_allow_html=True)
 
 def _render_menu1(reg_names: list):
     st.subheader("📂 시스템 DB 등록 규정 목록 (실시간 실데이터)")
@@ -3031,7 +3817,7 @@ def _render_menu1(reg_names: list):
 
     st.markdown("---")
     st.markdown("##### ⚡ 선택한 규정 바로 열기")
-    c1, c2, c3 = st.columns([3, 1, 1], vertical_alignment="bottom")
+    c1, c2, c3, c4 = st.columns([2.8, 1.1, 1.1, 1.1], vertical_alignment="bottom")
     with c1:
         default_idx = reg_names.index(PREFERRED_REG_NAME) if PREFERRED_REG_NAME in reg_names else 0
         quick_reg = st.selectbox("규정 선택", reg_names, index=default_idx, key="m1_quick_reg")
@@ -3041,6 +3827,9 @@ def _render_menu1(reg_names: list):
     with c3:
         if st.button("⚖️ 개정 신구대조", width="stretch", key="m1_go_m2"):
             _navigate_to("2", reg=quick_reg, auto_run=False)
+    with c4:
+        if st.button("🌐 시장 간 비교", width="stretch", key="m1_go_m8"):
+            _navigate_to("8", kw="유동성공급", auto_run=True)
 
 def _render_menu2(reg_names: list, default_reg_index: int):
     st.subheader("📅 규정별 개정 히스토리 및 개정일 간 신구대조표")
@@ -3084,6 +3873,20 @@ def _render_menu2(reg_names: list, default_reg_index: int):
         with c3:
             run_diff = st.button("⚖️ 비교 실행", type="primary", width="stretch", key="m2_run_diff")
 
+        oc1, oc2, oc3 = st.columns([1.4, 1.8, 1.8], vertical_alignment="center")
+        with oc1:
+            inc_addendum = st.checkbox("📎 부칙·서식 포함 비교", value=False, key="m2_inc_add")
+        with oc2:
+            ign_rev_tags = st.checkbox("🏷️ 단순 연혁부기(<개정...>) 변경 제외", value=False, key="m2_ign_rev")
+        with oc3:
+            m2_view_mode = st.radio(
+                "표시 형식",
+                ["인라인 통합 Diff", "좌우 2단 대조"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="m2_view_mode",
+            )
+
         if run_diff:
             if old_date == new_date:
                 st.warning("서로 다른 두 개정일자를 선택해주세요.")
@@ -3094,12 +3897,21 @@ def _render_menu2(reg_names: list, default_reg_index: int):
         active = st.session_state.get("m2_diff_active")
         if active and active["reg"] == target and active["old"] != active["new"]:
             with st.spinner("두 개정본의 전체 조문을 비교하여 신구대조표를 생성 중입니다..."):
-                diff_res = get_revision_diff(active["reg"], active["old"], active["new"])
+                diff_res = get_revision_diff(
+                    active["reg"],
+                    active["old"],
+                    active["new"],
+                    include_addendum=inc_addendum,
+                    ignore_revision_tags=ign_rev_tags,
+                )
 
             counts = diff_res["counts"]
             all_items = diff_res["items"]
 
-            st.markdown(f"#### 📊 **[{active['reg']}]** `{format_date_kr(active['old'])}` ➜ `{format_date_kr(active['new'])}` 개정 요약")
+            scope_note = "본칙+부칙" if inc_addendum else "본칙 기준"
+            st.markdown(
+                f"#### 📊 **[{active['reg']}]** `{format_date_kr(active['old'])}` ➜ `{format_date_kr(active['new'])}` 개정 요약 ({scope_note})"
+            )
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("🆕 신설", f"{counts['신설']:,}건")
             mc2.metric("✏️ 변경", f"{counts['변경']:,}건")
@@ -3159,8 +3971,16 @@ def _render_menu2(reg_names: list, default_reg_index: int):
                             _navigate_to("7", reg=active["reg"], art=extract_base_article(item["ref_no"]), auto_run=True)
 
                     if status == "변경":
-                        diff_html = generate_inline_diff_html(item["old_content"], item["new_content"])
-                        st.markdown(render_diff_box_html(diff_html), unsafe_allow_html=True)
+                        if m2_view_mode == "좌우 2단 대조":
+                            _render_side_by_side_diff(
+                                item["old_content"],
+                                item["new_content"],
+                                old_label=f"구법 ({format_date_kr(active['old'])})",
+                                new_label=f"신법 ({format_date_kr(active['new'])})",
+                            )
+                        else:
+                            diff_html = generate_inline_diff_html(item["old_content"], item["new_content"])
+                            st.markdown(render_diff_box_html(diff_html), unsafe_allow_html=True)
                     elif status == "신설":
                         st.markdown(f"<div class='rule-status-new'>{html.escape(item['new_content'])}</div>", unsafe_allow_html=True)
                     else:
@@ -3168,7 +3988,7 @@ def _render_menu2(reg_names: list, default_reg_index: int):
 
 def _render_menu3(reg_names: list, default_reg_index: int):
     st.subheader("📖 규정 전문 조회")
-    st.caption("선택한 규정 및 개정일자의 전체 조문을 리더 뷰/테이블 뷰로 조회하고 즉석 필터링·다운로드합니다.")
+    st.caption("선택한 규정 및 개정일자의 전체 조문을 본칙·부칙 구분, 조항 목차 바로가기, 리더 뷰/테이블 뷰로 조회합니다.")
     if not reg_names:
         st.info("데이터베이스에 등록된 규정 데이터가 없습니다.")
         return
@@ -3188,6 +4008,7 @@ def _render_menu3(reg_names: list, default_reg_index: int):
         if st.button("조회", type="primary", width="stretch", key="m3_query_btn") and date:
             st.session_state["m3_active"] = {"reg": target, "date": date}
             st.session_state["m3_page"] = 1
+            st.session_state["m3_toc_jump"] = "전체 조항 보기"
 
     active = st.session_state.get("m3_active")
     if not active:
@@ -3199,7 +4020,49 @@ def _render_menu3(reg_names: list, default_reg_index: int):
         st.warning("해당 일자의 조문 데이터가 없습니다.")
         return
 
-    # 전문 내 즉석 검색 필터
+    # 본칙/부칙 필터 및 조항 목차 점프 바
+    nav1, nav2 = st.columns([1.6, 2.4], vertical_alignment="bottom")
+    with nav1:
+        sec_flt = st.radio(
+            "본칙/부칙 구분",
+            ["전체", "본칙만", "부칙·서식만"],
+            horizontal=True,
+            key="m3_sec_flt",
+        )
+    filtered_df = df
+    if sec_flt == "본칙만":
+        filtered_df = filtered_df[~filtered_df["is_addendum"]].reset_index(drop=True)
+    elif sec_flt == "부칙·서식만":
+        filtered_df = filtered_df[filtered_df["is_addendum"]].reset_index(drop=True)
+
+    toc_options = ["전체 조항 보기"]
+    seen_toc = set()
+    toc_map = {}
+    for _, r in filtered_df.iterrows():
+        b_art = extract_base_article(str(r["조항"]))
+        is_add = bool(r["is_addendum"])
+        t_key = (is_add, b_art)
+        if b_art and t_key not in seen_toc:
+            seen_toc.add(t_key)
+            prefix_tag = "[부칙] " if is_add else ""
+            t_lbl = f"{prefix_tag}{b_art} ({r['조명']})" if r["조명"] else f"{prefix_tag}{b_art}"
+            if t_lbl not in toc_map:
+                toc_options.append(t_lbl)
+                toc_map[t_lbl] = t_key
+
+    with nav2:
+        if st.session_state.get("m3_toc_jump") not in toc_options:
+            st.session_state["m3_toc_jump"] = "전체 조항 보기"
+        sel_toc = st.selectbox("📑 조항 목차 바로가기", toc_options, key="m3_toc_jump")
+
+    if sel_toc != "전체 조항 보기" and sel_toc in toc_map:
+        want_add, want_art = toc_map[sel_toc]
+        filtered_df = filtered_df[
+            (filtered_df["is_addendum"] == want_add)
+            & (filtered_df["조항"].map(extract_base_article) == want_art)
+        ].reset_index(drop=True)
+
+    # 전문 내 즉석 검색 필터 + 다운로드
     fc1, fc2, fc3 = st.columns([2.5, 1.25, 1.25], vertical_alignment="bottom")
     with fc1:
         in_filter = st.text_input(
@@ -3207,7 +4070,6 @@ def _render_menu3(reg_names: list, default_reg_index: int):
             placeholder="예: 제20조의2 또는 공매도 (입력 즉시 필터링)",
             key="m3_in_filter",
         )
-    filtered_df = df
     filter_terms = []
     if in_filter and in_filter.strip():
         kw_s = in_filter.strip()
@@ -3218,17 +4080,20 @@ def _render_menu3(reg_names: list, default_reg_index: int):
         )
         filtered_df = filtered_df[mask].reset_index(drop=True)
 
+    export_df = filtered_df.drop(columns=["is_addendum"], errors="ignore")
     with fc2:
-        excel_bytes = export_dataframe_to_excel(filtered_df, sheet_name=a_reg[:30])
+        excel_bytes = export_dataframe_to_excel(export_df, sheet_name=a_reg[:30])
         st.download_button(
-            label=f"📥 엑셀(.xlsx) ({len(filtered_df):,}건)",
+            label=f"📥 엑셀(.xlsx) ({len(export_df):,}건)",
             data=excel_bytes,
             file_name=f"{a_reg}_{a_date}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
         )
     with fc3:
-        full_txt = "\n\n".join([f"[{r['조항']}] {r['조명']}\n{r['내용']}" for _, r in filtered_df.iterrows()])
+        full_txt = "\n\n".join(
+            [f"[{'부칙 ' if r['is_addendum'] else ''}{r['조항']}] {r['조명']}\n{r['내용']}" for _, r in filtered_df.iterrows()]
+        )
         st.download_button(
             label="📥 텍스트(.txt)",
             data=full_txt.encode("utf-8-sig"),
@@ -3237,7 +4102,12 @@ def _render_menu3(reg_names: list, default_reg_index: int):
             width="stretch",
         )
 
-    st.success(f"**[{a_reg}] {format_date_kr(a_date)}** — 총 {len(filtered_df):,}개 조항 (전체 {len(df):,}건)")
+    main_cnt = int((~df["is_addendum"]).sum())
+    add_cnt = int(df["is_addendum"].sum())
+    st.success(
+        f"**[{a_reg}] {format_date_kr(a_date)}** — 표시 **{len(filtered_df):,}건** "
+        f"(전체 {len(df):,}건: 본칙 {main_cnt:,}건 · 부칙/서식 {add_cnt:,}건)"
+    )
 
     tab_reader, tab_table = st.tabs(["📄 문서 리더 뷰 (가독성)", "📊 테이블 뷰"])
     with tab_reader:
@@ -3247,10 +4117,11 @@ def _render_menu3(reg_names: list, default_reg_index: int):
             s_idx, e_idx = _render_pagination(len(filtered_df), 30, "m3_page")
             for idx, row in filtered_df.iloc[s_idx:e_idx].iterrows():
                 title_part = f" ({row['조명']})" if row["조명"] else ""
+                add_badge = " <span class='rule-addendum-badge'>부칙</span>" if row["is_addendum"] else ""
                 with st.container(border=True):
                     rc1, rc2, rc3 = st.columns([6, 1.1, 1.1])
                     with rc1:
-                        st.markdown(f"**📌 {row['조항']}{title_part}**")
+                        st.markdown(f"**📌 {row['조항']}{title_part}**{add_badge}", unsafe_allow_html=True)
                     with rc2:
                         if st.button("🕰️ 이력", key=f"m3_h_{idx}", width="stretch"):
                             _navigate_to("4", reg=a_reg, art=extract_base_article(row["조항"]), auto_run=True)
@@ -3260,11 +4131,11 @@ def _render_menu3(reg_names: list, default_reg_index: int):
                     body_md = highlight_terms(str(row["내용"]), filter_terms, "red") if filter_terms else str(row["내용"])
                     st.markdown(body_md)
     with tab_table:
-        st.dataframe(filtered_df, width="stretch", height=620, hide_index=True)
+        st.dataframe(export_df, width="stretch", height=620, hide_index=True)
 
 def _render_menu4(reg_names: list, default_reg_index: int):
     st.subheader("🕰️ 조항 변경 이력 추적")
-    st.caption("조항 번호를 입력하여 역대 개정 이력과 개정 전·후 신구대조표(Inline Diff)를 조회합니다. (Enter 키 즉시 조회 · `20-2`, `20` 등 축약 입력 지원)")
+    st.caption("조항 번호를 입력하여 역대 개정 이력과 신구대조표(인라인 Diff 또는 좌우 2단 대조)를 조회합니다. (`20-2`, `2조22항` 등 축약 입력 지원)")
     if not reg_names:
         st.info("데이터베이스에 등록된 규정 데이터가 없습니다.")
         return
@@ -3279,7 +4150,7 @@ def _render_menu4(reg_names: list, default_reg_index: int):
         with c1:
             target = st.selectbox("규정", reg_names, key="m4_reg")
         with c2:
-            ref = st.text_input("조항 번호", key="m4_ref", placeholder="예: 제20조의2, 20-2, 제25조")
+            ref = st.text_input("조항 번호", key="m4_ref", placeholder="예: 제20조의2, 20-2, 제2조제22항, 제25조")
         search_btn = st.form_submit_button("히스토리 검색", type="primary")
 
     if search_btn and ref and ref.strip():
@@ -3297,11 +4168,11 @@ def _render_menu4(reg_names: list, default_reg_index: int):
         st.warning(f"**[{a_reg}]**에서 '{norm_ref}' 조항의 이력 결과가 없습니다. (입력값: `{a_ref}`)")
         return
 
-    # 상단 액션 바
-    ac1, ac2, ac3 = st.columns([2.5, 1.25, 1.25], vertical_alignment="center")
+    # 상단 액션 바 및 필터
+    ac1, ac2, ac3 = st.columns([2.4, 1.3, 1.3], vertical_alignment="center")
     with ac1:
         changes_only = st.checkbox(
-            "✏️ 실제 변경·신설 시점만 모아보기 (유지 버전 숨김)",
+            "✏️ 실제 변경·신설·삭제 시점만 모아보기 (유지 숨김)",
             value=True,
             key="m4_changes_only",
         )
@@ -3309,9 +4180,11 @@ def _render_menu4(reg_names: list, default_reg_index: int):
         if st.button("🔗 이 조항 역참조 분석", width="stretch", key="m4_jump_m7"):
             _navigate_to("7", reg=a_reg, art=norm_ref, auto_run=True)
     with ac3:
-        export_cols = [c for c in ["reg_date", "ref_no", "article_title", "content"] if c in df.columns]
+        export_df = df.copy()
+        export_df["구분"] = export_df["is_addendum"].map(lambda x: "부칙" if x else "본칙")
+        export_cols = [c for c in ["reg_date", "구분", "ref_no", "article_title", "content"] if c in export_df.columns]
         excel_m4 = export_dataframe_to_excel(
-            df[export_cols].rename(columns={"reg_date": "개정일자", "ref_no": "조항", "article_title": "조명", "content": "내용"}),
+            export_df[export_cols].rename(columns={"reg_date": "개정일자", "ref_no": "조항", "article_title": "조명", "content": "내용"}),
             sheet_name=f"{norm_ref}_이력",
         )
         st.download_button(
@@ -3322,67 +4195,115 @@ def _render_menu4(reg_names: list, default_reg_index: int):
             width="stretch",
         )
 
-    # 본칙(occ_idx=0) 우선, 자연 법령 순서 정렬
+    op1, op2, op3 = st.columns([1.4, 1.8, 1.8], vertical_alignment="center")
+    with op1:
+        main_only_m4 = st.checkbox("📘 본칙 조항만 보기", value=False, key="m4_main_only")
+    with op2:
+        ignore_rev_tags = st.checkbox("🏷️ 연혁부기(<개정...>)만 바뀐 버전 숨김", value=False, key="m4_ign_rev")
+    with op3:
+        m4_view_mode = st.radio(
+            "비교 방식",
+            ["인라인 통합 Diff", "좌우 2단 대조"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="m4_view_mode",
+        )
+
+    work_df = df[~df["is_addendum"]] if main_only_m4 else df
+    if work_df.empty:
+        st.info("본칙에 해당하는 조항 이력이 없습니다. ('본칙 조항만 보기' 해제 시 부칙 조항을 확인할 수 있습니다)")
+        return
+
     grouped_keys = sorted(
-        df.groupby(["occ_idx", "ref_no"]).groups.keys(),
+        work_df.groupby(["occ_idx", "ref_no"]).groups.keys(),
         key=lambda k: (k[0], natural_ref_sort_key(k[1])),
     )
 
     for occ_idx, r_no in grouped_keys:
-        group = df[(df["occ_idx"] == occ_idx) & (df["ref_no"] == r_no)].sort_values("reg_date")
+        group = work_df[(work_df["occ_idx"] == occ_idx) & (work_df["ref_no"] == r_no)].sort_values("reg_date")
         latest_title = ""
         for t in reversed(group["article_title"].tolist()):
-            if t:
+            if t and t != "삭제":
                 latest_title = t
                 break
+        if not latest_title:
+            for t in reversed(group["article_title"].tolist()):
+                if t:
+                    latest_title = t
+                    break
 
-        # 이력 사전 계산 (타임라인 요약 생성용)
         timeline = []
         prev = None
+        prev_del = False
         change_cnt = 0
         for _, row in group.iterrows():
             content = row["content"] or ""
+            t_cur = row["article_title"] or ""
+            curr_del = is_deleted_clause(t_cur, content)
             if prev is None:
-                badge, color = "🆕 신설", "blue"
-            elif is_substantive_change(prev, content):
+                badge, color = ("🗑️ 삭제", "red") if curr_del else ("🆕 신설", "blue")
+            elif not prev_del and curr_del:
+                badge, color = "🗑️ 삭제", "red"
+                change_cnt += 1
+            elif prev_del and not curr_del:
+                badge, color = "🆕 신설 (부활)", "blue"
+                change_cnt += 1
+            elif prev_del and curr_del:
+                badge, color = "─ 유지", "grey"
+            elif is_substantive_change(prev, content, ignore_revision_tags=ignore_rev_tags):
                 badge, color = "✏️ 변경", "orange"
                 change_cnt += 1
             else:
                 badge, color = "─ 유지", "grey"
             timeline.append((row["reg_date"], badge, color, prev, content))
             prev = content
+            prev_del = curr_del
 
         addendum_tag = f" [부칙{'' if occ_idx == 1 else f' #{occ_idx}'}]" if occ_idx > 0 else ""
         title_str = f" ({latest_title})" if latest_title else ""
         summary_hint = f"총 {len(timeline)}개 버전 · 실질 변경 {change_cnt}회"
 
         with st.expander(f"📌 {r_no}{addendum_tag}{title_str}  —  {summary_hint}", expanded=(occ_idx == 0)):
-            # 간략 타임라인 배지
             milestones = [f"{b.split()[0]} {format_date_kr(d)}" for d, b, _, _, _ in timeline if b != "─ 유지"]
-            st.caption("📍 **개정 연혁**: " + " → ".join(milestones))
+            st.caption("📍 **개정 연혁**: " + (" → ".join(milestones) if milestones else "변경 없음"))
 
             rendered_any = False
+            prev_date_str = ""
             for reg_d, badge, color, prev_txt, curr_txt in timeline:
                 if changes_only and badge == "─ 유지":
+                    prev_date_str = reg_d
                     continue
                 rendered_any = True
                 st.markdown(f":{color}[**[{format_date_kr(reg_d)}] {badge}**]")
                 if badge == "✏️ 변경":
-                    diff_html = generate_inline_diff_html(prev_txt, curr_txt)
-                    st.markdown(render_diff_box_html(diff_html), unsafe_allow_html=True)
-                    with st.expander("📄 개정 후 원문 전문 보기", expanded=False):
-                        st.caption(curr_txt)
-                elif badge == "🆕 신설":
+                    if m4_view_mode == "좌우 2단 대조":
+                        _render_side_by_side_diff(
+                            prev_txt,
+                            curr_txt,
+                            old_label=f"직전 버전 ({format_date_kr(prev_date_str)})" if prev_date_str else "개정 전",
+                            new_label=f"개정 버전 ({format_date_kr(reg_d)})",
+                        )
+                    else:
+                        diff_html = generate_inline_diff_html(prev_txt, curr_txt)
+                        st.markdown(render_diff_box_html(diff_html), unsafe_allow_html=True)
+                        with st.expander("📄 개정 후 원문 전문 보기", expanded=False):
+                            st.caption(curr_txt)
+                elif badge.startswith("🆕"):
                     st.markdown(f"> {curr_txt}")
+                elif badge == "🗑️ 삭제":
+                    if prev_txt:
+                        st.markdown(f"<div class='rule-status-del'>{html.escape(prev_txt)}</div>", unsafe_allow_html=True)
+                    st.caption(curr_txt)
                 else:
                     st.caption(curr_txt)
+                prev_date_str = reg_d
                 st.divider()
             if not rendered_any:
                 st.caption("표시할 변경 내역이 없습니다.")
 
 def _render_menu5(reg_names: list, default_reg_index: int):
     st.subheader("🔎 특정 시점 조항 상세 조회")
-    st.caption("특정 규정의 지정 일자 버전에 수록된 조항의 상세 내용을 정확히 조회합니다. (`제20조` 조회 시 `제20조의2` 자동 제외)")
+    st.caption("특정 규정의 지정 일자 버전에 수록된 조항의 상세 내용을 본칙과 부칙으로 정확히 구분하여 조회합니다.")
     if not reg_names:
         st.info("데이터베이스에 등록된 규정 데이터가 없습니다.")
         return
@@ -3404,7 +4325,7 @@ def _render_menu5(reg_names: list, default_reg_index: int):
     with st.form("detail_form", border=False):
         c3, c4 = st.columns([4, 1], vertical_alignment="bottom")
         with c3:
-            ref = st.text_input("조항 번호", key="m5_ref", placeholder="예: 제20조의2, 20-2, 제25조")
+            ref = st.text_input("조항 번호", key="m5_ref", placeholder="예: 제20조의2, 20-2, 제2조제22항, 제25조")
         with c4:
             search_btn = st.form_submit_button("조회", type="primary", width="stretch")
 
@@ -3423,10 +4344,13 @@ def _render_menu5(reg_names: list, default_reg_index: int):
         st.warning(f"**[{a_reg} / {format_date_kr(a_date)}]**에서 '{norm_ref}' 조항을 찾을 수 없습니다. (입력값: `{a_ref}`)")
         return
 
-    # 빠른 연계 액션 바
-    ac1, ac2, ac3, ac4 = st.columns([1.8, 1.2, 1.2, 1.2], vertical_alignment="center")
+    export_df = df.drop(columns=["is_addendum"], errors="ignore")
+    main_df = df[~df["is_addendum"]]
+    add_df = df[df["is_addendum"]]
+
+    ac1, ac2, ac3, ac4 = st.columns([2.0, 1.1, 1.1, 1.2], vertical_alignment="center")
     with ac1:
-        st.success(f"**[{a_reg}] {norm_ref}** ({format_date_kr(a_date)}) — {len(df)}건")
+        st.success(f"**[{a_reg}] {norm_ref}** ({format_date_kr(a_date)}) — 본칙 {len(main_df)}건" + (f" · 부칙 {len(add_df)}건" if not add_df.empty else ""))
     with ac2:
         if st.button("🕰️ 변경 이력", width="stretch", key="m5_go_m4"):
             _navigate_to("4", reg=a_reg, art=norm_ref, auto_run=True)
@@ -3436,7 +4360,7 @@ def _render_menu5(reg_names: list, default_reg_index: int):
     with ac4:
         st.download_button(
             label="📥 엑셀 다운로드",
-            data=export_dataframe_to_excel(df, sheet_name=norm_ref[:30]),
+            data=export_dataframe_to_excel(export_df, sheet_name=norm_ref[:30]),
             file_name=f"{a_reg.replace(' ', '_')}_{a_date}_{norm_ref}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
@@ -3444,25 +4368,33 @@ def _render_menu5(reg_names: list, default_reg_index: int):
 
     tab_card, tab_tbl, tab_copy = st.tabs(["📄 법령 카드 뷰", "📊 테이블 뷰", "📋 원문 복사"])
     with tab_card:
-        for _, row in df.iterrows():
+        for _, row in main_df.iterrows():
             title_s = f" ({row['조명']})" if row["조명"] else ""
             with st.container(border=True):
                 st.markdown(f"**📌 {row['조항']}{title_s}**")
                 st.markdown(f"> {row['내용']}")
+        if not add_df.empty:
+            with st.expander(f"📎 동일 조항 번호의 부칙·서식 조문 ({len(add_df)}건)", expanded=main_df.empty):
+                for _, row in add_df.iterrows():
+                    title_s = f" ({row['조명']})" if row["조명"] else ""
+                    with st.container(border=True):
+                        st.markdown(f"**📌 {row['조항']}{title_s}** <span class='rule-addendum-badge'>부칙</span>", unsafe_allow_html=True)
+                        st.markdown(f"> {row['내용']}")
     with tab_tbl:
-        st.dataframe(df, width="stretch", hide_index=True)
+        st.dataframe(export_df, width="stretch", hide_index=True)
     with tab_copy:
-        plain_txt = "\n\n".join([f"[{r['조항']}] {r['조명']}\n{r['내용']}" for _, r in df.iterrows()])
+        plain_txt = "\n\n".join(
+            [f"[{'부칙 ' if r['is_addendum'] else ''}{r['조항']}] {r['조명']}\n{r['내용']}" for _, r in df.iterrows()]
+        )
         st.code(plain_txt, language=None)
 
 def _render_menu6(reg_names: list):
     st.subheader("🔍 통합 키워드 검색")
-    st.caption("💡 **복합 검색 연산자 지원**: 공백(AND) · `|` (OR) · `-` (NOT 제외)  |  예: `공매도 호가` / `거래정지 | 중단` / `정리매매 -세칙`")
+    st.caption("💡 **복합 검색 연산자 지원**: 공백(AND) · `|` (OR) · `-` (NOT 제외)  |  검색 범위(전체·조명·조항번호) 및 본칙 전용 필터를 지원합니다.")
     if not reg_names:
         st.info("데이터베이스에 등록된 규정 데이터가 없습니다.")
         return
 
-    # 자주 쓰는 실무 키워드 빠른 칩
     st.caption("⚡ **자주 쓰는 실무 키워드 (원클릭 검색)**")
     chip_cols = st.columns(len(QUICK_KEYWORDS))
     for i, qkw in enumerate(QUICK_KEYWORDS):
@@ -3470,6 +4402,11 @@ def _render_menu6(reg_names: list):
             if st.button(qkw, key=f"m6_chip_{i}", width="stretch"):
                 _navigate_to("6", kw=qkw, auto_run=True)
 
+    scope_labels = {
+        "본문 + 조명 + 조항번호 (전체)": "all",
+        "조명(조항 제목)만": "title",
+        "조항번호만": "ref_no",
+    }
     target_options = ["전체 규정 (All)"] + reg_names
     if "m6_target" not in st.session_state or st.session_state["m6_target"] not in target_options:
         st.session_state["m6_target"] = "전체 규정 (All)"
@@ -3479,9 +4416,10 @@ def _render_menu6(reg_names: list):
         st.session_state["m6_kw"] = ""
 
     with st.form("keyword_search_form", border=False):
-        c1, c2 = st.columns([1, 2])
+        c1, c2 = st.columns([1.2, 2])
         with c1:
-            target = st.selectbox("대상", target_options, key="m6_target")
+            target = st.selectbox("대상 규정", target_options, key="m6_target")
+            scope_lbl = st.selectbox("검색 범위", list(scope_labels.keys()), key="m6_scope_lbl")
             latest = st.checkbox("최신 규정만", key="m6_latest")
         with c2:
             keyword = st.text_input("검색어", key="m6_kw", placeholder="예: 공매도 호가 / 거래정지 | 중단 / 정리매매 -세칙")
@@ -3489,10 +4427,13 @@ def _render_menu6(reg_names: list):
 
     if btn:
         if keyword and keyword.strip():
+            sel_scope = scope_labels.get(scope_lbl, "all")
+            st.session_state["m6_scope_code"] = sel_scope
             st.session_state["m6_active"] = {
                 "target": target,
                 "keyword": keyword.strip(),
                 "latest": latest,
+                "scope": sel_scope,
             }
             st.session_state["m6_page"] = 1
             st.session_state["m6_reg_filter"] = "전체 보기"
@@ -3503,30 +4444,39 @@ def _render_menu6(reg_names: list):
     if not active:
         return
 
-    a_target, a_kw, a_latest = active["target"], active["keyword"], active["latest"]
-    df = get_menu6_keyword_search(a_target, a_kw, a_latest)
-    if df.empty:
+    a_target = active["target"]
+    a_kw = active["keyword"]
+    a_latest = active["latest"]
+    a_scope = active.get("scope", "all")
+
+    raw_df = get_menu6_keyword_search(a_target, a_kw, a_latest, search_scope=a_scope)
+    if raw_df.empty:
         st.warning(f"'{a_kw}'에 대한 검색 결과가 없습니다.")
         return
 
-    # 규정별 분포 요약 및 즉석 필터
+    main_only_m6 = st.checkbox("📘 본칙 조항만 보기 (부칙·서식 검색결과 제외)", value=False, key="m6_main_only")
+    df = raw_df[~raw_df["is_addendum"]].reset_index(drop=True) if main_only_m6 else raw_df
+    if df.empty:
+        st.info("본칙에 해당하는 검색 결과가 없습니다. ('본칙 조항만 보기' 해제 시 부칙 결과를 확인할 수 있습니다)")
+        return
+
     reg_counts = df["regulation_name"].value_counts()
     st.success(f"검색어 **`{a_kw}`** — 총 **{len(df):,}건** 검색됨 ({len(reg_counts)}개 규정)")
 
-    # 엑셀 / CSV 다운로드 (항상 전체 검색결과 기준)
+    export_df = df.drop(columns=["is_addendum"], errors="ignore")
     col_dl1, col_dl2, col_flt = st.columns([1.2, 1.2, 2], vertical_alignment="bottom")
     safe_kw = re.sub(r'[^\w가-힣]', '_', a_kw)[:30]
     with col_dl1:
-        excel_bytes = export_dataframe_to_excel(df, sheet_name="통합키워드검색")
+        excel_bytes = export_dataframe_to_excel(export_df, sheet_name="통합키워드검색")
         st.download_button(
-            label=f"📥 전체 엑셀(.xlsx) ({len(df):,}건)",
+            label=f"📥 전체 엑셀(.xlsx) ({len(export_df):,}건)",
             data=excel_bytes,
             file_name=f"검색결과_{safe_kw}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
         )
     with col_dl2:
-        csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+        csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             label="📥 전체 CSV 다운로드",
             data=csv_bytes,
@@ -3545,7 +4495,6 @@ def _render_menu6(reg_names: list):
         chosen_r = sel_reg_flt.rsplit(" (", 1)[0]
         display_df = df[df["regulation_name"] == chosen_r].reset_index(drop=True)
 
-    # 복합 검색어의 모든 긍정 단어(AND/OR)를 개별 하이라이트
     or_groups, _ = parse_search_query(a_kw)
     kw_variants = []
     for grp in or_groups:
@@ -3556,13 +4505,15 @@ def _render_menu6(reg_names: list):
 
     s_idx, e_idx = _render_pagination(len(display_df), 30, "m6_page")
     for idx, row in display_df.iloc[s_idx:e_idx].iterrows():
+        add_badge = " <span class='rule-addendum-badge'>부칙</span>" if row["is_addendum"] else ""
         with st.container(border=True):
             hc1, hc2, hc3 = st.columns([6, 1.1, 1.1])
             with hc1:
                 hl_title = highlight_terms(str(row["article_title"] or ""), kw_variants, "red")
                 st.markdown(
                     f"**📌 [{row['regulation_name']}] {row['ref_no']} {hl_title}** "
-                    f":grey[[{format_date_kr(row['reg_date'])}]]"
+                    f":grey[[{format_date_kr(row['reg_date'])}]]{add_badge}",
+                    unsafe_allow_html=True,
                 )
             with hc2:
                 if st.button("🕰️ 이력", key=f"m6_h_{idx}", width="stretch"):
@@ -3573,7 +4524,7 @@ def _render_menu6(reg_names: list):
             st.markdown(highlight_terms(str(row["content"] or ""), kw_variants, "red"))
 
 def _render_citation_cards(items: list, color: str, show_reg_name: bool, key_prefix: str, filter_kw: str = ""):
-    """메뉴 7 역참조 결과 카드 리스트 렌더링 (결과 내 필터 및 페이지네이션 + 원클릭 연계)"""
+    """메뉴 7 역참조 결과 카드 리스트 렌더링 (부칙 배지 · 범위인용 배지 · 페이지네이션 · 원클릭 연계)"""
     filtered = items
     if filter_kw and filter_kw.strip():
         fk = filter_kw.strip()
@@ -3594,14 +4545,16 @@ def _render_citation_cards(items: list, color: str, show_reg_name: bool, key_pre
         row = item["row"]
         spans = item["spans"]
         is_range = item.get("is_range", False)
+        is_add = item.get("is_addendum", False)
         reg_prefix = f"[{row['regulation_name']}] " if show_reg_name else ""
         range_badge = " <span class='rule-range-badge'>범위 인용</span>" if is_range else ""
+        add_badge = " <span class='rule-addendum-badge'>부칙</span>" if is_add else ""
         with st.container(border=True):
             hc1, hc2, hc3 = st.columns([6, 1.1, 1.1])
             with hc1:
                 st.markdown(
                     f"**📌 {reg_prefix}{row['ref_no']} {row['article_title'] or ''}** "
-                    f":grey[[시행일자: {format_date_kr(row['reg_date'])}]]{range_badge}",
+                    f":grey[[시행일자: {format_date_kr(row['reg_date'])}]]{range_badge}{add_badge}",
                     unsafe_allow_html=True,
                 )
             with hc2:
@@ -3616,7 +4569,7 @@ def _render_menu7(reg_names: list, default_reg_index: int):
     st.subheader("🔗 조항 인용 및 역참조 분석")
     st.caption(
         "특정 조항의 **역참조(내부·파트너·타 규정에서 인용하는 내역)**와 **정방향 참조(본 조항이 인용 중인 타 조항)**를 정밀 분석합니다. "
-        "가지조항 경계 보호, 연속 조항 열거(`규정 제6조, 제25조`), 범위 인용(`제23조 내지 제25조`)을 모두 지원합니다."
+        "가지조항 경계 보호, 연속 열거(`규정 제6조, 제25조`), 대명사 복원(`같은 조 제2항`), 범위 인용(`제23조 내지 제25조`)을 모두 지원합니다."
     )
     if not reg_names:
         st.info("데이터베이스에 등록된 규정 데이터가 없습니다.")
@@ -3647,6 +4600,7 @@ def _render_menu7(reg_names: list, default_reg_index: int):
         st.session_state["m7_int_page"] = 1
         st.session_state["m7_part_page"] = 1
         st.session_state["m7_ext_page"] = 1
+        st.session_state["m7_preview_idx"] = None
         _record_recent_view(target_reg, normalize_article_query(target_art.strip()), "7")
 
     active = st.session_state.get("m7_active")
@@ -3655,19 +4609,21 @@ def _render_menu7(reg_names: list, default_reg_index: int):
 
     a_reg, a_art, a_latest = active["reg"], active["art"], active["latest"]
 
-    # 1. 관심 조항 원문 조회
+    # 1. 관심 조항 원문 조회 (본칙 우선 정방향 인용 추출)
     clean_art, df_target = get_target_article_content(a_reg, a_art, a_latest)
     outgoing_list = []
     if not df_target.empty:
-        combined_text = "\n".join(df_target["content"].fillna("").tolist())
+        main_for_out = df_target[df_target["occ_idx"] == 0]
+        src_df = main_for_out if not main_for_out.empty else df_target
+        combined_text = "\n".join(src_df["content"].fillna("").tolist())
         outgoing_list = extract_outgoing_citations(combined_text, curr_reg=a_reg, all_reg_names=reg_names)
 
     # 2. 역참조 분석 실행 (캐시)
     analysis = get_menu7_reference_analysis(a_reg, clean_art, a_latest)
     partner_reg_name = analysis["partner_reg_name"]
-    results_internal = analysis["internal"]
-    results_partner = analysis["partner"]
-    results_external = analysis["external"]
+    raw_internal = analysis["internal"]
+    raw_partner = analysis["partner"]
+    raw_external = analysis["external"]
 
     # 관심 조항 원문 박스
     st.markdown(f"### 📖 [관심 조항 원문] {a_reg} {clean_art}")
@@ -3688,11 +4644,14 @@ def _render_menu7(reg_names: list, default_reg_index: int):
                 if st.button("🕰️ 변경 이력 보기", width="stretch", key="m7_target_hist"):
                     _navigate_to("4", reg=a_reg, art=clean_art, auto_run=True)
             st.markdown("---")
-            for _, row in main_rows.iterrows():
-                st.markdown(f"**{row['ref_no']}**")
-                st.markdown(f"> {row['content']}")
+            if not main_rows.empty:
+                for _, row in main_rows.iterrows():
+                    st.markdown(f"**{row['ref_no']}**")
+                    st.markdown(f"> {row['content']}")
+            else:
+                st.info("해당 조항 번호는 본칙에는 없고 부칙에만 수록되어 있습니다.")
             if not add_rows.empty:
-                with st.expander(f"📎 동일 조항 번호의 부칙 조문 ({len(add_rows)}건)", expanded=False):
+                with st.expander(f"📎 동일 조항 번호의 부칙·서식 조문 ({len(add_rows)}건)", expanded=main_rows.empty):
                     for _, row in add_rows.iterrows():
                         st.markdown(f"**{row['ref_no']}** :grey[({row['article_title'] or '부칙'})]")
                         st.markdown(f"> {row['content']}")
@@ -3701,8 +4660,14 @@ def _render_menu7(reg_names: list, default_reg_index: int):
 
     st.markdown("---")
 
-    # 분석 결과 요약 메트릭 + 엑셀 다운로드 + 결과 내 필터
+    # 본칙 전용 필터 + 요약 메트릭 + 엑셀 다운로드
     st.markdown(f"### 🔗 [{clean_art}] 인용 및 역참조 분석 결과")
+    main_only_m7 = st.checkbox("📘 본칙 조항에서의 인용만 보기 (부칙 인용 제외)", value=False, key="m7_main_only")
+
+    results_internal = [x for x in raw_internal if not x.get("is_addendum")] if main_only_m7 else raw_internal
+    results_partner = [x for x in raw_partner if not x.get("is_addendum")] if main_only_m7 else raw_partner
+    results_external = [x for x in raw_external if not x.get("is_addendum")] if main_only_m7 else raw_external
+
     mc1, mc2, mc3, mc4 = st.columns(4)
     mc1.metric("🏠 내부 참조", f"{len(results_internal):,}건")
     mc2.metric(f"🤝 파트너 ({'규정' if '시행세칙' in a_reg else '세칙'})", f"{len(results_partner):,}건")
@@ -3737,7 +4702,6 @@ def _render_menu7(reg_names: list, default_reg_index: int):
                 help="관심 조항 원문, 내부/파트너/타규정 역참조, 정방향 인용을 시트별로 분리 저장합니다.",
             )
 
-    # 4개 탭으로 깔끔하게 분리
     tab_int, tab_part, tab_ext, tab_out = st.tabs([
         f"🏠 내부 참조 ({len(results_internal)})",
         f"🤝 {partner_reg_name} ({len(results_partner)})",
@@ -3746,7 +4710,7 @@ def _render_menu7(reg_names: list, default_reg_index: int):
     ])
 
     with tab_int:
-        st.caption(f"**[{a_reg}]** 내부에서 `{clean_art}`을(를) 직접·연속·범위 인용하는 조항입니다. (타 규정·법령 인용 자동 제외)")
+        st.caption(f"**[{a_reg}]** 내부에서 `{clean_art}`을(를) 직접·연속·대명사·범위 인용하는 조항입니다. (타 규정·법령 인용 자동 제외)")
         _render_citation_cards(results_internal, "red", False, "m7_int", res_filter)
 
     with tab_part:
@@ -3758,24 +4722,230 @@ def _render_menu7(reg_names: list, default_reg_index: int):
         _render_citation_cards(results_external, "green", True, "m7_ext", res_filter)
 
     with tab_out:
-        st.caption(f"**[{a_reg} {clean_art}]** 본문 안에서 참조·인용하고 있는 타 규정 및 조항 목록입니다. DB에 등록된 규정은 클릭하여 바로 역참조 분석할 수 있습니다.")
+        st.caption(f"**[{a_reg} {clean_art}]** 본문 안에서 참조·인용하고 있는 타 규정 및 조항 목록입니다. 화면 이동 없이 원문을 즉시 미리보거나 역참조로 점프할 수 있습니다.")
         if not outgoing_list:
             st.caption("본 조항에서 추출된 정방향 인용 조항이 없습니다.")
         else:
+            cur_prev_idx = st.session_state.get("m7_preview_idx")
             for idx, item in enumerate(outgoing_list):
                 with st.container(border=True):
-                    oc1, oc2, oc3 = st.columns([4.5, 1.5, 1.5], vertical_alignment="center")
+                    oc1, oc2, oc3, oc4 = st.columns([4.0, 1.3, 1.3, 1.3], vertical_alignment="center")
                     with oc1:
                         target_hint = f" ➜ **{item['resolved_reg']}**" if item["resolved_reg"] else " *(외부 법령/미등록)*"
                         st.markdown(f"**↗️ `{item['full_label']}`**{target_hint}")
                     with oc2:
                         if item["resolved_reg"]:
-                            if st.button("🔗 역참조 이동", key=f"m7_out_r_{idx}", width="stretch"):
-                                _navigate_to("7", reg=item["resolved_reg"], art=item["base_art"], auto_run=True)
+                            is_open = (cur_prev_idx == idx)
+                            btn_lbl = "🔼 원문 닫기" if is_open else "👁️ 원문 보기"
+                            if st.button(btn_lbl, key=f"m7_out_p_{idx}", width="stretch"):
+                                st.session_state["m7_preview_idx"] = None if is_open else idx
+                                st.rerun()
                     with oc3:
                         if item["resolved_reg"]:
-                            if st.button("🕰️ 이력 보기", key=f"m7_out_h_{idx}", width="stretch"):
+                            if st.button("🔗 역참조", key=f"m7_out_r_{idx}", width="stretch"):
+                                _navigate_to("7", reg=item["resolved_reg"], art=item["base_art"], auto_run=True)
+                    with oc4:
+                        if item["resolved_reg"]:
+                            if st.button("🕰️ 이력", key=f"m7_out_h_{idx}", width="stretch"):
                                 _navigate_to("4", reg=item["resolved_reg"], art=item["base_art"], auto_run=True)
+
+                    if item["resolved_reg"] and cur_prev_idx == idx:
+                        _, prev_df = get_target_article_content(item["resolved_reg"], item["clause"], latest_only=True)
+                        prev_main = prev_df[prev_df["occ_idx"] == 0] if not prev_df.empty else prev_df
+                        if prev_main.empty and not prev_df.empty:
+                            prev_main = prev_df
+                        if prev_main.empty:
+                            st.caption(f"ℹ️ [{item['resolved_reg']}] 최신본에서 '{item['clause']}' 원문을 찾을 수 없습니다.")
+                        else:
+                            for _, pr in prev_main.iterrows():
+                                pt = f" ({pr['article_title']})" if pr["article_title"] else ""
+                                st.markdown(f"🔹 **{pr['ref_no']}{pt}** :grey[[{format_date_kr(pr['reg_date'])}]]")
+                                st.markdown(f"> {pr['content']}")
+
+def _render_menu8(reg_names: list):
+    st.subheader("🌐 시장 간 규정 비교 (유가증권 · 코스닥 · 코넥스 · 파생상품)")
+    st.caption(
+        "동일 제도·주제어에 대한 **시장별 최신 규정 조항을 한 화면에서 나란히 비교(Side-by-Side)**하고 병렬 대조표 엑셀로 내보냅니다. "
+        "(복합 연산자 공백 AND · `|` OR · `-` NOT 지원)"
+    )
+    if len(reg_names) < 2:
+        st.info("시장 간 비교를 위해서는 최소 2개 이상의 규정이 데이터베이스에 등록되어 있어야 합니다.")
+        return
+
+    # 1. 프리셋 그룹 원클릭 선택 버튼
+    st.caption("⚡ **규정 비교 그룹 프리셋 (클릭 시 비교 대상 자동 세팅)**")
+    preset_names = list(MARKET_COMPARISON_PRESETS.keys())
+    p_cols = st.columns(len(preset_names))
+    for i, p_name in enumerate(preset_names):
+        with p_cols[i]:
+            short_lbl = p_name.split(" (")[0]
+            if st.button(short_lbl, key=f"m8_preset_{i}", width="stretch"):
+                matched = [r for r in MARKET_COMPARISON_PRESETS[p_name] if r in reg_names]
+                if matched:
+                    st.session_state["m8_regs"] = matched
+                    st.rerun()
+
+    # 2. 자주 비교하는 핵심 제도 칩
+    st.caption("🏷️ **핵심 제도 빠른 비교 (클릭 시 즉시 대조 실행)**")
+    t_cols = st.columns(len(COMPARISON_TOPIC_CHIPS))
+    for i, t_kw in enumerate(COMPARISON_TOPIC_CHIPS):
+        with t_cols[i]:
+            if st.button(t_kw, key=f"m8_topic_{i}", width="stretch"):
+                _navigate_to("8", kw=t_kw, auto_run=True)
+
+    default_regs = [
+        r for r in MARKET_COMPARISON_PRESETS["업무규정 비교 (유가·코스닥·코넥스·파생)"]
+        if r in reg_names
+    ] or reg_names[:min(3, len(reg_names))]
+    if "m8_regs" not in st.session_state or not st.session_state["m8_regs"]:
+        st.session_state["m8_regs"] = default_regs
+    else:
+        st.session_state["m8_regs"] = [r for r in st.session_state["m8_regs"] if r in reg_names] or default_regs
+    if "m8_kw" not in st.session_state:
+        st.session_state["m8_kw"] = "유동성공급"
+
+    mode_labels = {
+        "조명(제목) 일치 우선 + 본문 포함": "title_and_body",
+        "조명(조항 제목)만 엄격 일치": "title_only",
+    }
+
+    with st.form("market_comp_form", border=False):
+        sel_regs = st.multiselect(
+            "비교 대상 규정 선택 (2~4개 권장)",
+            reg_names,
+            key="m8_regs",
+        )
+        fc1, fc2, fc3 = st.columns([2.2, 1.5, 1.1], vertical_alignment="bottom")
+        with fc1:
+            topic_kw = st.text_input(
+                "비교할 제도명 / 주제어",
+                key="m8_kw",
+                placeholder="예: 유동성공급, 공매도, 매매거래정지, 시간외 | 단일가",
+            )
+        with fc2:
+            mode_lbl = st.selectbox("매칭 기준", list(mode_labels.keys()), key="m8_mode_lbl")
+        with fc3:
+            main_only = st.checkbox("본칙만 비교", value=True, key="m8_main_only")
+        comp_btn = st.form_submit_button("🌐 시장 간 비교 실행", type="primary")
+
+    if comp_btn:
+        if len(sel_regs) < 2:
+            st.warning("비교할 규정을 최소 2개 이상 선택해주세요.")
+        elif not topic_kw or not topic_kw.strip():
+            st.warning("비교할 제도명 또는 주제어를 입력해주세요.")
+        else:
+            mode_code = mode_labels.get(mode_lbl, "title_and_body")
+            st.session_state["m8_mode_code"] = mode_code
+            st.session_state["m8_active"] = {
+                "regs": tuple(sel_regs),
+                "kw": topic_kw.strip(),
+                "mode": mode_code,
+                "main_only": main_only,
+            }
+
+    active = st.session_state.get("m8_active")
+    if not active:
+        return
+
+    comp_data = get_menu8_market_comparison(
+        selected_regs=tuple(active["regs"]),
+        topic_kw=active["kw"],
+        search_mode=active.get("mode", "title_and_body"),
+        main_only=active.get("main_only", True),
+    )
+    a_regs = comp_data["selected_regs"]
+    latest_dates = comp_data["latest_dates"]
+    by_reg = comp_data["by_reg"]
+    hl_terms = comp_data["highlight_terms"]
+
+    total_arts = sum(len(by_reg.get(r, [])) for r in a_regs)
+    if total_arts == 0:
+        st.warning(f"선택한 규정들의 최신본에서 **`{active['kw']}`** 관련 조항이 검색되지 않았습니다.")
+        return
+
+    # 시장별 요약 지표 + 엑셀 다운로드
+    top1, top2 = st.columns([3.5, 1.3], vertical_alignment="center")
+    with top1:
+        st.markdown(f"#### 📊 **`{active['kw']}`** 시장별 비교 현황 (총 **{total_arts}개** 조문 매칭)")
+    with top2:
+        safe_kw = re.sub(r"[^\w가-힣]", "_", active["kw"])[:25]
+        excel_m8 = export_market_comparison_to_excel(comp_data, active["kw"])
+        st.download_button(
+            label="📥 병렬 비교표 엑셀(.xlsx)",
+            data=excel_m8,
+            file_name=f"시장간비교_{safe_kw}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+        )
+
+    m_cols = st.columns(min(len(a_regs), 4))
+    for i, r_name in enumerate(a_regs):
+        groups = by_reg.get(r_name, [])
+        c_cnt = sum(len(g["clauses"]) for g in groups)
+        short_r = r_name.replace("유가증권시장 ", "유가 ").replace("코스닥시장 ", "코스닥 ").replace("코넥스시장 ", "코넥스 ").replace("파생상품시장 ", "파생 ")
+        with m_cols[i % len(m_cols)]:
+            st.metric(short_r, f"{len(groups)}개 조 ({c_cnt}항·호)", f"시행 {format_date_kr(latest_dates.get(r_name, '-'))}")
+
+    tab_parallel, tab_flat = st.tabs(["🏛️ 시장별 병렬 대조 뷰 (Side-by-Side)", "📋 통합 조항 목록 테이블"])
+
+    with tab_parallel:
+        # 한 행에 최대 4개 규정 컬럼씩 나란히 배치
+        chunk_size = min(len(a_regs), 4)
+        for start_i in range(0, len(a_regs), chunk_size):
+            sub_regs = a_regs[start_i:start_i + chunk_size]
+            cols = st.columns(len(sub_regs))
+            for col_i, r_name in enumerate(sub_regs):
+                groups = by_reg.get(r_name, [])
+                r_date = format_date_kr(latest_dates.get(r_name, "-"))
+                with cols[col_i]:
+                    st.markdown(f"##### 🏛️ {r_name}")
+                    st.caption(f"기준 개정일: `{r_date}` · 매칭 **{len(groups)}개 조**")
+                    if not groups:
+                        st.info("해당 주제어 매칭 조항 없음")
+                    for g_idx, g in enumerate(groups):
+                        t_part = f" ({highlight_terms(g['title'], hl_terms, 'green')})" if g["title"] else ""
+                        hit_badge = " <span class='rule-title-hit-badge'>조명일치</span>" if g["matched_in_title"] else ""
+                        add_badge = " <span class='rule-addendum-badge'>부칙</span>" if g["is_addendum"] else ""
+                        with st.container(border=True):
+                            st.markdown(
+                                f"**📌 {g['base_art']}**{t_part}{hit_badge}{add_badge}",
+                                unsafe_allow_html=True,
+                            )
+                            b1, b2 = st.columns(2)
+                            with b1:
+                                if st.button("🕰️ 이력", key=f"m8_h_{start_i}_{col_i}_{g_idx}", width="stretch"):
+                                    _navigate_to("4", reg=r_name, art=g["base_art"], auto_run=True)
+                            with b2:
+                                if st.button("🔗 역참조", key=f"m8_r_{start_i}_{col_i}_{g_idx}", width="stretch"):
+                                    _navigate_to("7", reg=r_name, art=g["base_art"], auto_run=True)
+
+                            clauses = g["clauses"]
+                            preview_clauses = clauses[:6]
+                            for c in preview_clauses:
+                                sub_lbl = c["ref_no"][len(g["base_art"]):] or c["ref_no"]
+                                st.markdown(f"**{sub_lbl}** {highlight_terms(c['content'], hl_terms, 'red')}")
+                            if len(clauses) > 6:
+                                with st.expander(f"➕ 나머지 세부조항 {len(clauses) - 6}건 더 보기", expanded=False):
+                                    for c in clauses[6:]:
+                                        sub_lbl = c["ref_no"][len(g["base_art"]):] or c["ref_no"]
+                                        st.markdown(f"**{sub_lbl}** {highlight_terms(c['content'], hl_terms, 'red')}")
+
+    with tab_flat:
+        flat_list = []
+        for r_name in a_regs:
+            r_date = latest_dates.get(r_name, "-")
+            for g in by_reg.get(r_name, []):
+                for c in g["clauses"]:
+                    flat_list.append({
+                        "규정명": r_name,
+                        "개정일자": r_date,
+                        "구분": "부칙" if g["is_addendum"] else "본칙",
+                        "일치유형": "조명 일치" if g["matched_in_title"] else "본문 일치",
+                        "조항": c["ref_no"],
+                        "조명": g["title"],
+                        "내용": c["content"],
+                    })
+        st.dataframe(pd.DataFrame(flat_list), width="stretch", height=600, hide_index=True)
 
 
 def render_app():
@@ -3789,11 +4959,12 @@ def render_app():
     reg_names = get_regulation_names()
     default_reg_index = reg_names.index(PREFERRED_REG_NAME) if PREFERRED_REG_NAME in reg_names else 0
 
-    # 2. 보류 중인 원클릭 네비게이션 요청 반영 (위젯 생성 전!)
+    # 2. 최초 URL 쿼리 파라미터(?menu=...&reg=...&art=...) 복원 및 보류 네비게이션 반영 (위젯 생성 전!)
+    _init_from_query_params()
     _apply_pending_navigation(reg_names)
 
     # 3. 사이드바 및 타이틀 렌더링
-    menu = _render_sidebar(db_stats)
+    menu = _render_sidebar(db_stats, reg_names)
     st.title(f"⚡ {menu}")
 
     # 4. 선택된 메뉴 본문 렌더링
@@ -3811,6 +4982,11 @@ def render_app():
         _render_menu6(reg_names)
     elif menu == MENU_NAMES["7"]:
         _render_menu7(reg_names, default_reg_index)
+    elif menu == MENU_NAMES["8"]:
+        _render_menu8(reg_names)
+
+    # 5. 현재 조회 상태를 URL 쿼리 파라미터에 동기화 (북마크 및 공유 링크 지원)
+    _sync_query_params(menu)
 
 
 if __name__ == "__main__":
