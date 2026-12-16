@@ -8,3 +8,4 @@ sqlalchemy
 requests
 beautifulsoup4
 lxml
+z3-solver

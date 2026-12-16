@@ -46,6 +46,25 @@ try:
 except Exception:
     HAS_RULE_VERIFIER = False
 
+# 핵심 규칙 형식검증(Phase 3: Z3/SMT + Lean 4) 모듈 임포트 시도
+try:
+    from modules.formal_engine import (
+        TickBracket,
+        SECURITY_TYPES,
+        verify_tick_brackets_z3,
+        evaluate_price_limit,
+        evaluate_circuit_breaker,
+        evaluate_voluntary_delisting,
+        verify_lean4_files,
+        run_phase3_formal_suite,
+        FORMAL_DIR,
+    )
+    HAS_FORMAL_ENGINE = True
+except Exception:
+    HAS_FORMAL_ENGINE = False
+    SECURITY_TYPES = {}
+    FORMAL_DIR = Path("formal")
+
 # =========================================================
 # 1. 설정 및 상수 정의
 # =========================================================
@@ -62,6 +81,7 @@ MENU_NAMES = {
     "7": "7. 조항 인용(역참조) 검색",
     "8": "8. 시장 간 규정 비교",
     "9": "9. 규정 무결성 정적 검증",
+    "10": "10. 핵심 규칙 형식검증 (Z3·Lean 4)",
 }
 
 PREFERRED_REG_NAME = "유가증권시장 업무규정"
@@ -5610,6 +5630,497 @@ def _render_menu9(reg_names: list, default_reg_index: int):
         st.code(lean_code, language="lean")
 
 
+@st.cache_data(ttl=600)
+def get_menu10_formal_report():
+    """메뉴 10: 핵심 수치·조건 규칙 Z3/SMT + Lean 4 형식검증 통합 리포트 캐싱."""
+    if not HAS_FORMAL_ENGINE:
+        return None
+    conn = get_connection()
+    try:
+        return run_phase3_formal_suite(conn)
+    finally:
+        conn.close()
+
+
+def export_formal_report_to_excel(suite: dict) -> bytes:
+    """메뉴 10 핵심 규칙 형식검증 통합 리포트를 다중 시트 엑셀(.xlsx)로 변환."""
+    out = io.BytesIO()
+    ts = suite["tick_size"]
+    cb = suite["circuit_breaker"]
+    dl = suite["voluntary_delisting"]
+    l4 = suite["lean4"]
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        prov_rows = [
+            {
+                "도메인 키": k,
+                "규정명": p.get("regulation_name", ""),
+                "개정일자": p.get("reg_date", ""),
+                "추출 조항 수": p.get("clause_count", 0),
+                "SHA-256": p.get("sha256", ""),
+            }
+            for k, p in suite.get("provenance", {}).items()
+        ]
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(prov_rows) if prov_rows else pd.DataFrame([{"안내": "원문 출처 정보 없음"}]),
+            "0_DB원문출처",
+        )
+
+        tick_rows = [
+            {
+                "구간": w.get("구간"),
+                "대표 반례 가격": w.get("대표 반례 가격"),
+                "코스닥(2022) 호가단위": w.get("코스닥(2022 구규정) 호가단위"),
+                "코스닥(2026) 호가단위": w.get("코스닥(2026 현행) 호가단위"),
+                "변화": w.get("변화"),
+                "배수": w.get("배수"),
+            }
+            for w in ts["kosdaq_2022_vs_2026_diff"]["witnesses"]
+        ]
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(tick_rows) if tick_rows else pd.DataFrame([{"안내": "차이 없음"}]),
+            "1_호가단위_신구대조",
+        )
+
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(ts["price_limit_diff"]["witnesses"]),
+            "2_가격제한폭_반례",
+        )
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame([
+                {"불변식": p["name"], "수식": p["formula"], "증명": "PROVED" if p["proved"] else "FAILED", "반례": p["counterexample"] or ""}
+                for p in cb["properties"]
+            ]),
+            "3_서킷브레이커_불변식",
+        )
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(cb["semantic_diff_witnesses"]),
+            "4_서킷브레이커_신구대조",
+        )
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame([
+                {"불변식": p["name"], "수식": p["formula"], "증명": "PROVED" if p["proved"] else "FAILED", "반례": p["counterexample"] or ""}
+                for p in dl["properties"]
+            ]),
+            "5_자진상폐_불변식",
+        )
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(dl["boundary_cases"]),
+            "6_자진상폐_경계사례",
+        )
+        lean_rows = [
+            {
+                "모듈": m["module"],
+                "경로": m["path"],
+                "정리 수": m["theorem_count"],
+                "sorry": m["sorry_count"],
+                "axiom": m["axiom_count"],
+                "검증": "VERIFIED" if m["verified"] else "FAILED",
+                "소요(ms)": m["elapsed_ms"],
+                "SHA-256": m["sha256"],
+            }
+            for m in l4.get("modules", [])
+        ]
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(lean_rows) if lean_rows else pd.DataFrame([{"안내": "Lean 4 모듈 없음"}]),
+            "7_Lean4_커널증명서",
+        )
+    return out.getvalue()
+
+
+def _format_brackets_df(brackets: list) -> pd.DataFrame:
+    rows = []
+    for b in brackets:
+        hi = f"{b.max_price:,}원 미만" if b.max_price is not None else "이상 (상한 없음)"
+        rows.append({
+            "최저 가격(이상)": f"{b.min_price:,}원",
+            "최고 가격": hi,
+            "호가가격단위": f"{b.tick_size:,}원",
+            "근거 조항": b.source_ref,
+        })
+    return pd.DataFrame(rows)
+
+
+def _render_menu10():
+    st.subheader("🔬 핵심 수치·조건 규칙 형식검증 (Z3 SMT · Lean 4 커널 증명)")
+    st.caption(
+        "DB의 실제 규정 원문(SHA-256 출처 추적)으로부터 핵심 수치·상태기계·법적 요건을 Rule IR로 추출하고, "
+        "**Z3 SMT 솔버**로 실시간 경계 반례·의미적 신구대조를 자동 합성하며 **Lean 4 커널**로 불변식을 수학적으로 증명합니다."
+    )
+    if not HAS_FORMAL_ENGINE:
+        st.error("형식검증 엔진(`modules/formal_engine.py`) 또는 `z3-solver`를 로드할 수 없습니다.")
+        return
+
+    with st.spinner("실제 DB 원문을 기반으로 Z3 SMT 불변식 검증 및 의미적 신구대조를 실행 중입니다..."):
+        suite = get_menu10_formal_report()
+    if not suite:
+        st.warning("형식검증 리포트를 생성할 수 없습니다.")
+        return
+
+    ts = suite["tick_size"]
+    cb = suite["circuit_breaker"]
+    dl = suite["voluntary_delisting"]
+    l4 = st.session_state.get("m10_lean4_live") or suite["lean4"]
+
+    z3_props = (
+        ts["kospi_2026_verify"]["properties"]
+        + ts["kosdaq_2026_verify"]["properties"]
+        + cb["properties"]
+        + dl["properties"]
+    )
+    z3_proved = sum(1 for p in z3_props if p["proved"])
+    total_witnesses = (
+        len(ts["kosdaq_2022_vs_2026_diff"]["witnesses"])
+        + len(ts["etf_2023_vs_2026_diff"]["witnesses"])
+        + len(ts["price_limit_diff"]["witnesses"])
+        + len(cb["semantic_diff_witnesses"])
+    )
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Z3 불변식 증명", f"{z3_proved} / {len(z3_props)}", "100% PROVED" if z3_proved == len(z3_props) else "결함 검출")
+    k2.metric("KOSPI ≡ KOSDAQ", "완전 동치" if ts["market_equivalence"]["equivalent"] else "차이 존재", "Z3 UNSAT 증명")
+    k3.metric("의미적 신구대조 반례", f"{total_witnesses}건", "자동 합성(SMT)")
+    k4.metric("Lean 4 커널 정리", f"{l4.get('total_theorems', 0)}개", "VERIFIED" if l4.get("all_verified") else "미검증")
+    k5.metric("Lean 4 sorry / axiom", f"{l4.get('total_sorries', 0)}건", "무결 증명서")
+    k6.metric("DB 원문 출처 해시", f"{len(suite.get('provenance', {}))}개 조문군", "SHA-256 고정")
+
+    c_dl, c_ref = st.columns([2.2, 1.0], vertical_alignment="center")
+    with c_dl:
+        st.download_button(
+            "📥 Phase 3 형식검증 통합 리포트 엑셀 다운로드 (.xlsx)",
+            data=export_formal_report_to_excel(suite),
+            file_name="KRX_핵심규칙_형식검증_Z3_Lean4.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    with c_ref:
+        if st.button("🔄 Z3 검증 캐시 새로고침", key="m10_refresh", width="stretch"):
+            get_menu10_formal_report.clear()
+            st.rerun()
+
+    with st.expander("🔐 DB 원문 출처(Provenance) SHA-256 및 추출 조문 확인", expanded=False):
+        prov_rows = [
+            {
+                "도메인 키": k,
+                "규정명": p.get("regulation_name", ""),
+                "개정일자": p.get("reg_date", ""),
+                "조항 수": p.get("clause_count", 0),
+                "원문 SHA-256 (앞 16자리)": (p.get("sha256") or "")[:16],
+            }
+            for k, p in suite.get("provenance", {}).items()
+        ]
+        st.dataframe(pd.DataFrame(prov_rows), width="stretch", hide_index=True)
+
+    tab_tick, tab_cb, tab_del, tab_lean = st.tabs([
+        "📈 호가가격단위 · 가격제한폭 (Z3)",
+        "🚨 서킷브레이커 3단계 FSM (Z3)",
+        "🏛️ 자진 상장폐지 & 재량 분리 (Z3)",
+        f"📐 Lean 4 커널 증명서 ({l4.get('total_theorems', 0)}정리)",
+    ])
+
+    # =========================================================
+    # Tab 1: 호가가격단위 & 가격제한폭
+    # =========================================================
+    with tab_tick:
+        st.markdown("##### ① DB 실시간 파싱 호가가격단위 구간표 & Z3 4대 불변식 (완전성·배타성·단조성·양수성)")
+        tc1, tc2 = st.columns(2)
+        with tc1:
+            st.markdown(f"**유가증권시장 현행 ({len(ts['kospi_2026_brackets'])}구간 · 세칙 제32조제②항)**")
+            st.dataframe(_format_brackets_df(ts["kospi_2026_brackets"]), width="stretch", hide_index=True)
+            st.dataframe(
+                pd.DataFrame([
+                    {"불변식": p["name"], "상태": "✅ PROVED" if p["proved"] else f"❌ 반례: {p['counterexample']}"}
+                    for p in ts["kospi_2026_verify"]["properties"]
+                ]),
+                width="stretch",
+                hide_index=True,
+            )
+        with tc2:
+            st.markdown(f"**코스닥시장 현행 ({len(ts['kosdaq_2026_brackets'])}구간 · 세칙 제18조제②항)**")
+            st.dataframe(_format_brackets_df(ts["kosdaq_2026_brackets"]), width="stretch", hide_index=True)
+            if ts["market_equivalence"]["equivalent"]:
+                st.success(
+                    f"✅ **시장 간 완전 동치 증명 완료 (Z3 UNSAT, {ts['market_equivalence']['elapsed_ms']} ms)**: "
+                    "모든 양의 정수 가격 `p ≥ 1`에 대해 유가증권시장과 코스닥시장의 현행 주권 호가가격단위가 수학적으로 완전히 일치합니다."
+                )
+            else:
+                st.error("❌ 시장 간 호가가격단위 차이가 발견되었습니다.")
+
+        st.markdown("---")
+        st.markdown("##### ② Z3 의미적 신구대조 (Semantic Diff) — 구규정 vs 현행 자동 반례 합성")
+        sd1, sd2 = st.columns(2)
+        with sd1:
+            st.markdown("**코스닥 주권 호가단위: 2022 구규정(5구간) vs 2026 현행(7구간)**")
+            st.dataframe(pd.DataFrame(ts["kosdaq_2022_vs_2026_diff"]["witnesses"]), width="stretch", hide_index=True)
+        with sd2:
+            st.markdown("**유가증권 ETF/ETN 호가단위: 2023.01(일괄 5원) vs 2026 현행(2,000원 미만 1원)**")
+            st.dataframe(pd.DataFrame(ts["etf_2023_vs_2026_diff"]["witnesses"]), width="stretch", hide_index=True)
+            st.markdown("**가격제한폭 포함 불변식: 2014(±15%) ⊂ 2026(±30%) ⊂ 신규상장일(60%~400%)**")
+            st.dataframe(pd.DataFrame(ts["price_limit_diff"]["witnesses"]), width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.markdown("##### ③ 인터랙티브 호가·가격제한폭 적합성 판정기 (규정 제20조·제21조 + 세칙 제31조·제32조)")
+        with st.form("m10_price_limit_form", border=True):
+            pc1, pc2, pc3, pc4, pc5 = st.columns([1.2, 1.2, 1.6, 0.9, 1.0], vertical_alignment="bottom")
+            with pc1:
+                sim_base = st.number_input("기준가격 (원)", min_value=1, max_value=10_000_000, value=10000, step=100)
+            with pc2:
+                sim_order = st.number_input("제출 호가 (원)", min_value=1, max_value=40_000_000, value=11510, step=10)
+            with pc3:
+                regime_map = {
+                    "2026 현행 일반 (±30%)": "2026_regular",
+                    "2014 구규정 (±15%)": "2014_regular",
+                    "2026 신규상장일 (60%~400%)": "2026_ipo",
+                    "정리매매종목 (가격제한 없음)": "2026_liquidation",
+                }
+                sel_regime_lbl = st.selectbox("적용 가격제한폭 제도", list(regime_map.keys()))
+            with pc4:
+                sim_mult = st.selectbox("배율(ETF)", [1, 2, 3], index=0)
+            with pc5:
+                st.form_submit_button("🧮 적합성 판정", type="primary", width="stretch")
+
+        pl_res = evaluate_price_limit(
+            int(sim_base),
+            int(sim_order),
+            regime=regime_map[sel_regime_lbl],
+            leverage_mult=int(sim_mult),
+            brackets=ts["kospi_2026_brackets"],
+        )
+        pl_old = evaluate_price_limit(
+            int(sim_base),
+            int(sim_order),
+            regime="2014_regular",
+            leverage_mult=int(sim_mult),
+            brackets=ts["kospi_2026_brackets"],
+        )
+        if pl_res["accepted"]:
+            st.success(f"✅ **수용(ACCEPTED)** — {pl_res['reason']}")
+        else:
+            st.error(f"❌ **거부(REJECTED)** — {pl_res['reason']}")
+        if regime_map[sel_regime_lbl] != "2014_regular" and pl_res["accepted"] != pl_old["accepted"]:
+            st.info(
+                f"🔍 **의미적 신구대조 감지**: 동일 호가 `{int(sim_order):,}원`은 **2014 구규정(±15%, "
+                f"{pl_old['lower_limit']:,}~{pl_old['upper_limit']:,}원)**에서는 "
+                f"{'수용' if pl_old['accepted'] else '거부'}되지만, 현재 선택 제도에서는 "
+                f"{'수용' if pl_res['accepted'] else '거부'}됩니다!"
+            )
+
+        st.markdown("---")
+        st.markdown("##### ④ 실시간 Z3 경계 결함(공백·중복·단조성 위반) 반례 합성 실험실")
+        st.caption("개정안 초안 작성 시 흔히 발생하는 구간 누락·중첩·단조성 역전을 고의로 주입하여 Z3 SMT 솔버가 정확한 반례 가격을 자동 탐색하는지 시험합니다.")
+        preset = st.radio(
+            "결함 시나리오 선택",
+            [
+                "공백(Gap) 결함 주입: 2,000~4,900원 (4,900~4,999원 누락)",
+                "중복(Overlap) 결함 주입: 2,000~5,500원 (5,000~5,499원 중첩)",
+                "단조성 위반 주입: 50,000~200,000원 호가단위를 20원으로 오기",
+                "정상 현행 7구간 (결함 없음)",
+            ],
+            horizontal=False,
+            key="m10_defect_preset",
+        )
+        test_bks = [TickBracket(b.min_price, b.max_price, b.tick_size, b.source_ref) for b in ts["kospi_2026_brackets"]]
+        if preset.startswith("공백"):
+            test_bks[1] = TickBracket(2000, 4900, 5, "개정안(공백 결함)")
+        elif preset.startswith("중복"):
+            test_bks[1] = TickBracket(2000, 5500, 5, "개정안(중복 결함)")
+        elif preset.startswith("단조성"):
+            test_bks[4] = TickBracket(50000, 200000, 20, "개정안(단조성 위반)")
+        bug_res = verify_tick_brackets_z3(test_bks)
+        if bug_res["all_proved"]:
+            st.success(f"✅ Z3 검증 통과 ({bug_res['elapsed_ms']} ms): 모든 양의 정수 가격에 대해 공백·중복·단조성 위반이 0건입니다.")
+        else:
+            st.error(f"🚨 Z3 결함 검출 ({bug_res['elapsed_ms']} ms)! 아래 수학적 반례가 자동 합성되었습니다:")
+            for pr in bug_res["properties"]:
+                if not pr["proved"]:
+                    st.warning(f"**❌ {pr['name']}** (`{pr['formula']}`)  \n→ Z3 반례: `{pr['counterexample']}`")
+
+    # =========================================================
+    # Tab 2: 서킷브레이커 3단계 FSM
+    # =========================================================
+    with tab_cb:
+        st.markdown("##### ① 서킷브레이커 3단계 FSM 5대 안전성 불변식 (규정 제25조 + 세칙 제39조)")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "안전성 불변식": p["name"],
+                    "형식 논리식": p["formula"],
+                    "Z3 증명": "✅ PROVED (UNSAT)" if p["proved"] else f"❌ 반례: {p['counterexample']}",
+                }
+                for p in cb["properties"]
+            ]),
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("##### ② 2014 구규정(단일 10%) vs 2026 현행(8%·15%·20% 3단계) 의미적 신구대조 반례")
+        st.dataframe(pd.DataFrame(cb["semantic_diff_witnesses"]), width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.markdown("##### ③ 인터랙티브 서킷브레이커 2014 vs 2026 실시간 비교 시뮬레이터")
+        with st.form("m10_cb_sim_form", border=True):
+            cbc1, cbc2, cbc3 = st.columns(3)
+            with cbc1:
+                cb_stage = st.selectbox("현재 당일 발동 단계", [0, 1, 2, 3], format_func=lambda x: f"{x}단계 ({['미발동', '1단계 완료', '2단계 완료', '3단계 종결'][x]})")
+                cb_drop = st.number_input("직전일 대비 지수 하락률 (%)", min_value=0.0, max_value=50.0, value=8.5, step=0.5)
+            with cbc2:
+                cb_extra = st.number_input("직전 중단 시점 대비 추가 하락률 (%)", min_value=0.0, max_value=30.0, value=1.5, step=0.5)
+                cb_dur = st.number_input("하락 지속 시간 (초)", min_value=0, max_value=600, value=60, step=10)
+            with cbc3:
+                cb_open = st.number_input("장 개시 후 경과 (분)", min_value=0, max_value=390, value=30, step=5)
+                cb_close = st.number_input("장 종료까지 잔여 시간 (분)", min_value=0, max_value=390, value=120, step=5)
+            st.form_submit_button("🚨 서킷브레이커 신구 판정 비교", type="primary")
+
+        cb_14 = evaluate_circuit_breaker(
+            stage=int(cb_stage), drop_pct=float(cb_drop), extra_drop_pct=float(cb_extra),
+            duration_sec=int(cb_dur), mins_after_open=int(cb_open), mins_before_close=int(cb_close), version="2014",
+        )
+        cb_26 = evaluate_circuit_breaker(
+            stage=int(cb_stage), drop_pct=float(cb_drop), extra_drop_pct=float(cb_extra),
+            duration_sec=int(cb_dur), mins_after_open=int(cb_open), mins_before_close=int(cb_close), version="2026",
+        )
+        cc_l, cc_r = st.columns(2)
+        with cc_l:
+            with st.container(border=True):
+                st.markdown("**📜 2014 구규정 (제25조 단일 10%)**")
+                st.info(cb_14["action_label"])
+                st.caption(cb_14["reason"])
+        with cc_r:
+            with st.container(border=True):
+                st.markdown("**⚡ 2026 현행 규정 (제25조 + 세칙 제39조 3단계)**")
+                if cb_26["action_code"] == 3:
+                    st.error(cb_26["action_label"])
+                elif cb_26["action_code"] > 0:
+                    st.warning(cb_26["action_label"])
+                else:
+                    st.success(cb_26["action_label"])
+                st.caption(cb_26["reason"])
+        if cb_14["action_code"] != cb_26["action_code"]:
+            st.warning("🔍 **규정 개정에 따른 실질적 판정 분기(Semantic Divergence)**가 발생한 시나리오입니다!")
+
+    # =========================================================
+    # Tab 3: 자진 상장폐지 & 재량 영역 분리
+    # =========================================================
+    with tab_del:
+        st.markdown("##### ① 유가증권시장 상장규정 제7조 5대 논리 불변식 (기계 판정 vs 제4항제4호 재량 분리)")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "논리 불변식": p["name"],
+                    "형식 논리식": p["formula"],
+                    "Z3 증명": "✅ PROVED (UNSAT)" if p["proved"] else f"❌ 반례: {p['counterexample']}",
+                }
+                for p in dl["properties"]
+            ]),
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("##### ② Z3 자동 추출 경계 사례 (Boundary Witnesses)")
+        st.dataframe(pd.DataFrame(dl["boundary_cases"]), width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.markdown("##### ③ 인터랙티브 자진 상장폐지 요건 판정기 (유가증권시장 상장규정 제7조)")
+        with st.form("m10_delist_form", border=True):
+            dc1, dc2, dc3 = st.columns(3)
+            with dc1:
+                sel_sec = st.selectbox(
+                    "증권 유형",
+                    list(SECURITY_TYPES.keys()),
+                    index=5,
+                    format_func=lambda k: SECURITY_TYPES[k],
+                )
+            with dc2:
+                dl_hold = st.number_input("발행인·LP 보유비율 (%)", min_value=0.0, max_value=100.0, value=95.0, step=0.5)
+                dl_days = st.number_input("상장기간 (일 · '1년 경과' = 366일 이상)", min_value=0, max_value=5000, value=365, step=1)
+            with dc3:
+                dl_kosdaq = st.checkbox("코스닥시장 이전상장 목적 (제4항제1호)", value=False)
+                dl_disc = st.checkbox("거래소의 심의불요 재량 인정 가정 (제4항제4호)", value=False)
+            st.form_submit_button("⚖️ 상장폐지 요건·재량 판정", type="primary")
+
+        dl_res = evaluate_voluntary_delisting(
+            sec_type=int(sel_sec),
+            holding_pct=float(dl_hold),
+            listing_days=int(dl_days),
+            moving_to_kosdaq=bool(dl_kosdaq),
+            exchange_discretion_exempt=bool(dl_disc),
+        )
+        rc1, rc2 = st.columns([3.5, 1.0], vertical_alignment="center")
+        with rc1:
+            if dl_res["can_apply"]:
+                st.success(f"✅ **신청 가능** — {dl_res['apply_reason']}")
+            else:
+                st.error(f"❌ **신청 불가** — {dl_res['apply_reason']}")
+            if dl_res["is_discretionary_zone"]:
+                st.warning(f"⚖️ **[거래소 재량 영역 분리]** {dl_res['review_label']}")
+            else:
+                st.info(f"🤖 **[기계 결정 영역]** {dl_res['review_label']}")
+            st.caption("근거 조항: " + " · ".join(dl_res["citations"]))
+        with rc2:
+            if st.button("🔎 상장규정 제7조 원문", key="m10_jump_delist", width="stretch"):
+                _navigate_to("5", reg="유가증권시장 상장규정", art="제7조", auto_run=True)
+
+    # =========================================================
+    # Tab 4: Lean 4 커널 증명서
+    # =========================================================
+    with tab_lean:
+        lc_top1, lc_top2 = st.columns([3.0, 1.2], vertical_alignment="center")
+        with lc_top1:
+            mode_txt = "실시간 로컬 Lean 4 커널 검증" if l4.get("live_kernel_available") else "사전 검증 증명서(formal/proof_manifest.json) 로드"
+            st.markdown(f"**검증 모드**: `{mode_txt}` · **버전**: `{l4.get('lean_version') or 'N/A'}` · **검증 시각**: `{l4.get('verified_at') or '-'}`")
+        with lc_top2:
+            if st.button("🔄 Lean 4 커널 실시간 재검증", key="m10_rerun_lean", width="stretch"):
+                with st.spinner("Lean 4 커널로 3개 형식증명 모듈을 컴파일 검증 중입니다..."):
+                    fresh_l4 = verify_lean4_files(save_manifest=False)
+                st.session_state["m10_lean4_live"] = fresh_l4
+                l4 = fresh_l4
+                if fresh_l4.get("live_kernel_available") and fresh_l4.get("all_verified"):
+                    st.success(f"✅ Lean 4 커널 재검증 완료! ({fresh_l4['total_theorems']}개 정리, sorry 0건)")
+                elif not fresh_l4.get("live_kernel_available"):
+                    st.info("ℹ️ 현재 실행 환경에는 `lean` 바이너리가 설치되어 있지 않아 사전 증명서(`formal/proof_manifest.json`)를 표시합니다.")
+
+        mods = l4.get("modules", [])
+        if mods:
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Lean 4 모듈": m["module"],
+                        "검증 상태": "✅ KERNEL VERIFIED" if m["verified"] else "❌ FAILED",
+                        "증명 정리 수": m["theorem_count"],
+                        "sorry": m["sorry_count"],
+                        "axiom": m["axiom_count"],
+                        "커널 소요(ms)": m["elapsed_ms"],
+                        "소스 SHA-256": (m["sha256"] or "")[:16],
+                    }
+                    for m in mods
+                ]),
+                width="stretch",
+                hide_index=True,
+            )
+
+            mod_names = [m["module"] for m in mods]
+            sel_mod_name = st.selectbox("증명 모듈 상세 및 Lean 4 소스 코드 보기", mod_names, key="m10_lean_mod_sel")
+            sel_mod = next(m for m in mods if m["module"] == sel_mod_name)
+            st.markdown(f"**증명된 정리 ({sel_mod['theorem_count']}개)**: " + ", ".join(f"`{t}`" for t in sel_mod.get("theorems", [])))
+
+            lean_path = Path(FORMAL_DIR).parent / sel_mod["path"]
+            if lean_path.exists():
+                lean_src = lean_path.read_text(encoding="utf-8")
+                st.download_button(
+                    f"📥 {sel_mod['module']}.lean 다운로드",
+                    data=lean_src.encode("utf-8"),
+                    file_name=f"{sel_mod['module']}.lean",
+                    mime="text/plain",
+                )
+                st.code(lean_src, language="lean")
+
+
 def render_app():
     """메인 Streamlit 애플리케이션 엔트리포인트"""
     st.set_page_config(page_title="금융 규정 검색 시스템", layout="wide", page_icon="⚡")
@@ -5648,6 +6159,8 @@ def render_app():
         _render_menu8(reg_names)
     elif menu == MENU_NAMES["9"]:
         _render_menu9(reg_names, default_reg_index)
+    elif menu == MENU_NAMES["10"]:
+        _render_menu10()
 
     # 5. 현재 조회 상태를 URL 쿼리 파라미터에 동기화 (북마크 및 공유 링크 지원)
     _sync_query_params(menu)

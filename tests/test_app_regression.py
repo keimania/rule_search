@@ -97,7 +97,9 @@ class TestAppMenuRegression(unittest.TestCase):
         # KRX 직접 파싱 및 정적 형식검증(메뉴 9) 통합 확인
         self.assertTrue(a.HAS_KRX_CRAWLER)
         self.assertTrue(a.HAS_RULE_VERIFIER)
+        self.assertTrue(a.HAS_FORMAL_ENGINE)
         self.assertIn("9", a.MENU_NAMES)
+        self.assertIn("10", a.MENU_NAMES)
 
         m9 = a.get_menu9_verification_report()
         self.assertIsNotNone(m9)
@@ -105,6 +107,16 @@ class TestAppMenuRegression(unittest.TestCase):
         self.assertGreater(m9["summary"]["text_edges_count"], 7000)
         xlsx_bytes = a.export_verification_report_to_excel(m9)
         self.assertGreater(len(xlsx_bytes), 5000)
+
+        # 핵심 규칙 형식검증(메뉴 10: Z3·Lean 4) 통합 확인
+        m10 = a.get_menu10_formal_report()
+        self.assertIsNotNone(m10)
+        self.assertTrue(m10["tick_size"]["market_equivalence"]["equivalent"])
+        self.assertTrue(m10["circuit_breaker"]["all_proved"])
+        self.assertTrue(m10["voluntary_delisting"]["all_proved"])
+        self.assertTrue(m10["lean4"]["all_verified"])
+        xlsx_m10 = a.export_formal_report_to_excel(m10)
+        self.assertGreater(len(xlsx_m10), 5000)
 
 
 if __name__ == "__main__":

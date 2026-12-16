@@ -1,0 +1,78 @@
+{
+  "live_kernel_available": true,
+  "lean_version": "Lean (version 4.35.0, arm64-apple-darwin24.6.0, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "verified_at": "2026-12-16 20:10:11",
+  "all_verified": true,
+  "total_theorems": 26,
+  "total_sorries": 0,
+  "modules": [
+    {
+      "module": "CircuitBreaker",
+      "path": "formal/KRXRules/CircuitBreaker.lean",
+      "sha256": "83910dd87b2704c9da340f2c1a7806584b59c065412c406968e3925127fd30de",
+      "theorem_count": 7,
+      "theorems": [
+        "no_direct_jump_to_termination",
+        "stage_monotone_and_stepwise",
+        "late_session_blocks_stage1_and_stage2",
+        "late_session_allows_stage3",
+        "extra_drop_guard_stage2",
+        "cb_2014_vs_2026_divergence_at_850bps",
+        "cb_2014_vs_2026_divergence_stage3_late"
+      ],
+      "sorry_count": 0,
+      "axiom_count": 0,
+      "returncode": 0,
+      "verified": true,
+      "elapsed_ms": 256.6,
+      "stderr": ""
+    },
+    {
+      "module": "TickSizeAndPriceLimit",
+      "path": "formal/KRXRules/TickSizeAndPriceLimit.lean",
+      "sha256": "c8c7a015316e5965f6a2e0450c1dc71c206b072bb13f0e5f5b698658a32bdd58",
+      "theorem_count": 11,
+      "theorems": [
+        "kospi2026_tick_pos",
+        "kospi2026_tick_monotone",
+        "kosdaq2022_tick_monotone",
+        "kospi_kosdaq_2026_equiv",
+        "kosdaq_2022_vs_2026_shrink_at_1000",
+        "kosdaq_2022_vs_2026_expand_at_200000",
+        "etf_2023_vs_2026_diff_at_1500",
+        "calcLimitBand_mono_pct",
+        "price_limit_2014_le_2026",
+        "price_limit_2026_le_ipo_upper",
+        "upper_limit_strictly_above_base"
+      ],
+      "sorry_count": 0,
+      "axiom_count": 0,
+      "returncode": 0,
+      "verified": true,
+      "elapsed_ms": 1235.1,
+      "stderr": ""
+    },
+    {
+      "module": "VoluntaryDelisting",
+      "path": "formal/KRXRules/VoluntaryDelisting.lean",
+      "sha256": "b1e3fc5416a49f73968dff00642e1c179dfd0b2932635b86690c2b088baddaf9",
+      "theorem_count": 8,
+      "theorems": [
+        "apply_decision_non_contradiction",
+        "spac_always_forbidden",
+        "etf_always_forbidden",
+        "closed_fund_always_forbidden",
+        "elw_strictly_requires_full_holding",
+        "etn_exact_365_days_95pct_forbidden",
+        "etn_after_1year_95pct_allowed_and_exempt",
+        "discretion_isolated_to_non_kosdaq_common_equity"
+      ],
+      "sorry_count": 0,
+      "axiom_count": 0,
+      "returncode": 0,
+      "verified": true,
+      "elapsed_ms": 235.5,
+      "stderr": ""
+    }
+  ]
+}
