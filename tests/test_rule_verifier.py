@@ -145,6 +145,38 @@ class TestRuleVerifier(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_document_alias_resolution_and_nospace_partner(self):
+        """문서 내 '「...」(이하 "약칭"이라 한다)' 심볼 테이블 및 공백 없는 파트너 시행세칙 매칭 검증."""
+        conn = sqlite3.connect(":memory:")
+        ensure_krx_metadata_tables(conn, is_pg=False)
+        cur = conn.cursor()
+        rows = [
+            ("분쟁조정규정", "20260101", "1_제1조_0_0_0", "제1조", "목적",
+             "세부 절차는 세칙으로 정한다."),
+            ("분쟁조정규정", "20260101", "1_제10조_0_0_0", "제10조", "조정",
+             "조정 기준을 정한다."),
+            ("분쟁조정규정시행세칙", "20260101", "1_제1조_0_0_0", "제1조", "목적",
+             "이 세칙은 「분쟁조정규정」(이하 \"규정\"이라 한다) 제1조의 시행에 필요한 사항을 정한다."),
+            ("분쟁조정 운영지침", "20260101", "1_제1조_0_0_0", "제1조", "목적",
+             "이 지침은 「분쟁조정규정」(이하 \"조정규정\"이라 한다)의 운영을 정한다."),
+            ("분쟁조정 운영지침", "20260101", "1_제2조_0_0_0", "제2조", "준용",
+             "조정규정 제10조를 준용한다."),
+        ]
+        cur.executemany(
+            "INSERT INTO regulation_history (regulation_name, reg_date, unique_key, ref_no, article_title, content) VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        try:
+            rep = run_full_verification(conn)
+            # '조정규정 제10조'가 '분쟁조정규정 제10조'로 정확히 해석되어 오탐 0건
+            self.assertEqual(rep["summary"]["error_count"], 0)
+            # '분쟁조정규정' <-> '분쟁조정규정시행세칙' 공백 없는 파트너 매칭 100%
+            self.assertEqual(rep["delegation"]["overall_coverage_pct"], 100.0)
+            self.assertEqual(len(rep["delegation"]["pair_summaries"]), 1)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

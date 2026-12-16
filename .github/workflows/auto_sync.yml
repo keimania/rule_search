@@ -22,14 +22,14 @@ on:
           - hwp_only
           - both
       krx_scope:
-        description: 'KRX 수집 범위 (core: 핵심 24개 | market: 공개 업무규정 전체 | all: 전체)'
+        description: 'KRX 수집 범위 (all: 공개 전체 94개 | market: 공개 업무규정 | core: 핵심 24개)'
         required: false
-        default: 'core'
+        default: 'all'
         type: choice
         options:
-          - core
-          - market
           - all
+          - market
+          - core
       reg_filter:
         description: '특정 규정명만 수집할 경우 입력 (비워두면 krx_scope 전체)'
         required: false
@@ -80,7 +80,7 @@ jobs:
           if [ "$SYNC_SOURCE" = "krx_full_history" ]; then
             HISTORY_MODE="all"
           fi
-          SCOPE="${KRX_SCOPE:-core}"
+          SCOPE="${KRX_SCOPE:-all}"
           ARGS=(--scope "$SCOPE" --history "$HISTORY_MODE")
           if [ -n "$REG_FILTER" ]; then
             ARGS+=(--reg "$REG_FILTER")

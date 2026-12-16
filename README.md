@@ -78,12 +78,12 @@ streamlit run app.py
   # 특정 규정의 2005년 제정본 ~ 최신본 과거 전체 연혁 수집 (SQLite + Supabase)
   python scripts/crawl_krx.py --reg "유가증권시장 업무규정" --history all
 
-  # 핵심 24개 시장 규정 전체 과거 연혁(~1,440개 연혁) 로컬 전용 아카이브 DB 구축
-  python scripts/crawl_krx.py --scope core --history all --target sqlite --db-file regulation_full_history.db
-  KRX_SQLITE_DB=regulation_full_history.db streamlit run app.py
+  # 전체 공개 KRX 규정(94개) 최신본 일괄 동기화
+  python scripts/crawl_krx.py --scope all --history latest
 
-  # KRX 공개 업무규정 전체(~90개) 최신본 증분 동기화
-  python scripts/crawl_krx.py --scope market --history latest
+  # 전체 공개 KRX 규정(94개) 과거 전체 연혁(~1,978개) 로컬 전용 아카이브 DB 구축
+  python scripts/crawl_krx.py --scope all --history all --target sqlite --db-file regulation_full_history.db
+  KRX_SQLITE_DB=regulation_full_history.db streamlit run app.py
   ```
 
 ### 3. 규정 무결성 정적 형식검증 CLI (`scripts/verify_rules.py`)

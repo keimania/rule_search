@@ -101,8 +101,8 @@ class TestAppMenuRegression(unittest.TestCase):
 
         m9 = a.get_menu9_verification_report()
         self.assertIsNotNone(m9)
-        self.assertEqual(m9["summary"]["regulation_count"], 24)
-        self.assertGreater(m9["summary"]["text_edges_count"], 5000)
+        self.assertGreaterEqual(m9["summary"]["regulation_count"], 90)
+        self.assertGreater(m9["summary"]["text_edges_count"], 7000)
         xlsx_bytes = a.export_verification_report_to_excel(m9)
         self.assertGreater(len(xlsx_bytes), 5000)
 

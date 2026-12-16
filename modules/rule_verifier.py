@@ -130,18 +130,52 @@ def extract_base_article(ref_no: str) -> str:
 
 
 def extract_market_prefix(reg_name: str) -> str:
-    for mk in ("유가증권시장", "코스닥시장", "코넥스시장", "파생상품시장", "증권시장"):
+    for mk in (
+        "유가증권시장", "코스닥시장", "코넥스시장", "파생상품시장", "증권시장",
+        "KRX금시장", "KRX석유시장", "배출권 거래시장", "장외파생상품", "신종증권시장",
+    ):
         if (reg_name or "").startswith(mk):
             return mk
     return ""
 
 
-def get_partner_reg(reg_name: str) -> str:
+def get_partner_reg(reg_name: str, reg_nospace_map: Optional[Dict[str, str]] = None) -> str:
+    """상위 규정 ↔ 시행세칙 파트너명 반환 (공백 유무 차이 '분쟁조정규정시행세칙' 등 자동 대응)."""
     if not reg_name:
         return ""
     if "시행세칙" in reg_name:
-        return reg_name.replace(" 시행세칙", "").replace("시행세칙", "").strip()
-    return f"{reg_name} 시행세칙"
+        base = reg_name.replace(" 시행세칙", "").replace("시행세칙", "").strip()
+        if reg_nospace_map:
+            return reg_nospace_map.get(re.sub(r"\s+", "", base), base)
+        return base
+    cand = f"{reg_name} 시행세칙"
+    if reg_nospace_map:
+        return reg_nospace_map.get(re.sub(r"\s+", "", cand), cand)
+    return cand
+
+
+_DOC_ALIAS_RE = re.compile(
+    r"(?:「([^」]{2,80})」|『([^』]{2,80})』)"
+    r"\s*\(\s*이하\s*(?:이\s*(?:장|절|관|조|항|호|목|규정|세칙|지침|기준|요령)에서\s*)?"
+    r"[\"“']([^\"”']{1,35})[\"”']\s*(?:이?라\s*한다|라\s*함)"
+)
+
+
+def extract_document_aliases(nodes: Sequence[ClauseNode]) -> Dict[str, str]:
+    """
+    단일 규정 본문 전체에서 '「정식 규정명」(이하 "약칭"이라 한다)' 선언을 수집하여
+    문서 전용 약칭 심볼 테이블({공백제거약칭: 정식명칭}) 구축.
+    """
+    aliases: Dict[str, str] = {}
+    for n in nodes:
+        if n.is_addendum or n.is_deleted or "이하" not in (n.content or ""):
+            continue
+        for m in _DOC_ALIAS_RE.finditer(n.content):
+            full_name = (m.group(1) or m.group(2) or "").strip()
+            short_alias = re.sub(r"\s+", "", (m.group(3) or "").strip())
+            if full_name and short_alias and short_alias not in aliases:
+                aliases[short_alias] = full_name
+    return aliases
 
 
 def is_deleted_article_row(ref_no: str, title: str, content: str) -> bool:
@@ -292,7 +326,11 @@ def _is_external_statute_prefix(prefix_clean: str) -> bool:
     return False
 
 
-def _detect_governing_prefix_precise(content: str, start: int) -> Tuple[Optional[str], bool]:
+def _detect_governing_prefix_precise(
+    content: str,
+    start: int,
+    extra_alias_re: Optional[re.Pattern] = None,
+) -> Tuple[Optional[str], bool]:
     """
     content[start:] 조항 인용을 지배하는 접두어와 과거/종전 수식어 여부 반환.
     Returns: (governing_prefix_or_None, is_historical)
@@ -302,7 +340,17 @@ def _detect_governing_prefix_precise(content: str, start: int) -> Tuple[Optional
     before = re.split(r"(?:(?<!\d)\.\s+|\n|;)", chunk)[-1]
     is_hist = bool(_HISTORICAL_QUALIFIER_RE.search(before))
 
-    matches = list(_GOVERNING_PREFIX_RE.finditer(before))
+    base_matches = list(_GOVERNING_PREFIX_RE.finditer(before))
+    matches = list(base_matches)
+    if extra_alias_re is not None:
+        for em in extra_alias_re.finditer(before):
+            # 이미 더 긴 접두어 매치(예: 「유가증권시장 상장규정」, '같은 규정') 내부에 포함된 부분 매치는 제외
+            if any(bm.start() <= em.start() and em.end() <= bm.end() for bm in base_matches):
+                continue
+            matches.append(em)
+        # 시작 위치 오름차순, 동일 끝 위치에서는 더 긴 매치(더 앞선 start)가 reversed()에서 먼저 선택되도록 정렬
+        matches.sort(key=lambda mm: (mm.end(), -mm.start()))
+
     for m in reversed(matches):
         p_raw = m.group(0).strip()
         p_head = re.sub(r"\s*\(이하[^)]*\)$", "", p_raw).strip()
@@ -313,15 +361,15 @@ def _detect_governing_prefix_precise(content: str, start: int) -> Tuple[Optional
         after_p = before[m.end():]
         if after_p.strip() == "" or _CHAIN_ALLOW_RE.match(after_p):
             # '같은 규정' / '동 규정' / '같은 법' 등은 같은 문장 내 직전 명시 법령/규정으로 복원
-            if re.match(r"^(?:같은|동)\s*(?:규정|세칙|시행세칙|규칙|법|법률|영|시행령|지침|기준)$", p_head):
+            if re.match(r"^(?:같은|동)\s*(?:규정|세칙|시행세칙|규칙|법|법률|영|시행령|지침|기준|요령)$", p_head):
                 earlier = before[:m.start()]
                 quoted = re.findall(r"「[^」]{2,80}」|『[^』]{2,80}』", earlier)
                 if quoted:
                     return quoted[-1], is_hist
                 # 꺾쇠 없는 명시 규정명 (예: '상장규정 제53조 또는 같은 규정 제72조')
                 named = re.findall(
-                    r"(?:(?:유가증권시장|코스닥시장|코넥스시장|파생상품시장|증권시장)\s*)?"
-                    r"(?:상장규정|업무규정|공시규정|시장감시규정|회원관리규정|분쟁조정규정)(?:\s*시행세칙)?",
+                    r"(?:(?:유가증권시장|코스닥시장|코넥스시장|파생상품시장|증권시장|장외파생상품|KRX\s*금시장|KRX\s*석유시장|배출권\s*거래시장)\s*)?"
+                    r"(?:청산결제\s*)?(?:청산업무규정|상장규정|업무규정|공시규정|운영규정|시장감시규정|회원관리규정|분쟁조정규정)(?:\s*시행세칙)?",
                     earlier,
                 )
                 if named:
@@ -334,6 +382,7 @@ def _resolve_prefix_to_reg(
     prefix: Optional[str],
     curr_reg: str,
     reg_nospace_map: Dict[str, str],
+    doc_aliases: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str]:
     """
     지배 접두어를 (resolved_reg_name, category)로 해석.
@@ -343,23 +392,44 @@ def _resolve_prefix_to_reg(
         return curr_reg, "internal"
 
     p_clean = re.sub(r"[「」『』\"'“”\s]+", "", prefix)
+    is_curr_rule = "시행세칙" in curr_reg
+    partner = get_partner_reg(curr_reg, reg_nospace_map)
+    curr_ns = re.sub(r"\s+", "", curr_reg)
+
+    # 0) 문서 내 명시적 선언 약칭 심볼 테이블 최우선 해석 ('「OO규정」(이하 "청산업무규정"이라 한다)')
+    if doc_aliases and p_clean in doc_aliases:
+        aliased_full = doc_aliases[p_clean]
+        aliased_ns = re.sub(r"[「」『』\"'“”\s]+", "", aliased_full)
+        if _is_external_statute_prefix(aliased_ns):
+            return aliased_ns, "external_statute"
+        if aliased_ns in reg_nospace_map:
+            resolved = reg_nospace_map[aliased_ns]
+            cat = "internal" if resolved == curr_reg else ("partner" if resolved == partner else "external_krx")
+            return resolved, cat
+        return aliased_ns, "external_statute"
+
     if _is_external_statute_prefix(p_clean):
         return p_clean, "external_statute"
 
-    is_curr_rule = "시행세칙" in curr_reg
-    partner = get_partner_reg(curr_reg)
-    curr_ns = re.sub(r"\s+", "", curr_reg)
+    # 1) 자체 내부 지칭 (규정/세칙/지침/기준/요령/정관/계약서)
+    if p_clean in {
+        curr_ns,
+        "이지침", "본지침", "동지침", "같은지침",
+        "이기준", "본기준", "동기준", "같은기준",
+        "이요령", "본요령", "동요령",
+        "이정관", "본정관", "이계약서", "본계약서",
+    }:
+        return curr_reg, "internal"
 
-    # 1) 자체 내부 지칭
     if is_curr_rule:
-        if p_clean in {"세칙", "시행세칙", "이세칙", "이시행세칙", "동세칙", "본세칙", "당해세칙", "해당세칙", "같은세칙", curr_ns}:
+        if p_clean in {"세칙", "시행세칙", "이세칙", "이시행세칙", "동세칙", "본세칙", "당해세칙", "해당세칙", "같은세칙"}:
             return curr_reg, "internal"
         if p_clean in {"규정", "이규정", "당해규정", "해당규정", "동규정", "본규정", "같은규정"}:
             if partner in reg_nospace_map.values():
                 return partner, "partner"
             return partner, "external_statute"
     else:
-        if p_clean in {"규정", "이규정", "동규정", "본규정", "당해규정", "해당규정", "같은규정", curr_ns}:
+        if p_clean in {"규정", "이규정", "동규정", "본규정", "당해규정", "해당규정", "같은규정"}:
             return curr_reg, "internal"
         if p_clean in {"세칙", "시행세칙", "당해세칙", "해당세칙"}:
             if partner in reg_nospace_map.values():
@@ -388,7 +458,10 @@ def _resolve_prefix_to_reg(
 
     # 3) 동일 시장 내 약칭 (예: 코스닥시장 업무규정 시행세칙 내 '상장규정 제53조' -> 코스닥시장 상장규정)
     curr_mk = extract_market_prefix(curr_reg)
-    if curr_mk and p_clean in {"상장규정", "업무규정", "공시규정", "상장규정시행세칙", "업무규정시행세칙", "공시규정시행세칙"}:
+    if curr_mk and p_clean in {
+        "상장규정", "업무규정", "공시규정", "운영규정",
+        "상장규정시행세칙", "업무규정시행세칙", "공시규정시행세칙", "운영규정시행세칙",
+    }:
         cand_ns = re.sub(r"\s+", "", f"{curr_mk}{p_clean}")
         if cand_ns in reg_nospace_map:
             resolved = reg_nospace_map[cand_ns]
@@ -403,8 +476,10 @@ def extract_citations_from_clause(
     node: ClauseNode,
     reg_nospace_map: Dict[str, str],
     external_law_texts_in_clause: Optional[Set[str]] = None,
+    doc_aliases: Optional[Dict[str, str]] = None,
+    extra_alias_re: Optional[re.Pattern] = None,
 ) -> List[CitationEdge]:
-    """단일 본칙 조항에서 모든 정밀 인용 엣지 추출 (외부 법령·종전 참조 자동 분리)."""
+    """단일 본칙 조항에서 모든 정밀 인용 엣지 추출 (외부 법령·문서 약칭·종전 참조 자동 처리)."""
     content = repair_hwp_garbled_text(node.content or "")
     if not content:
         return []
@@ -419,7 +494,7 @@ def extract_citations_from_clause(
         norm_clause = to_arabic_ref(raw_clause)
         base_art = extract_base_article(norm_clause)
 
-        prefix, is_hist = _detect_governing_prefix_precise(content, m.start())
+        prefix, is_hist = _detect_governing_prefix_precise(content, m.start(), extra_alias_re=extra_alias_re)
 
         # 포털 공식 external_law 링크가 정확히 이 조문 문자열을 외부 법령으로 태그했으면 외부 법령 처리
         if not prefix and (raw_clause.strip() in ext_texts or base_art in ext_texts):
@@ -428,11 +503,10 @@ def extract_citations_from_clause(
         if is_hist:
             continue
 
-        target_reg, cat = _resolve_prefix_to_reg(prefix, node.regulation_name, reg_nospace_map)
+        target_reg, cat = _resolve_prefix_to_reg(prefix, node.regulation_name, reg_nospace_map, doc_aliases=doc_aliases)
         if cat == "external_statute":
             continue
 
-        # 본문 내 '제X조의 개정규정' 등 부칙성 경과 문구는 본칙에 드물지만, 자기 자신 조문 전체 참조는 유지(SCC에서 자가 루프 필터)
         key = (target_reg, norm_clause)
         if key in seen:
             continue
@@ -469,10 +543,10 @@ def extract_citations_from_clause(
                 continue
             last_art_m = prior_arts[-1]
             abs_pos = sent_start + last_art_m.start()
-            prefix, is_hist = _detect_governing_prefix_precise(content, abs_pos)
+            prefix, is_hist = _detect_governing_prefix_precise(content, abs_pos, extra_alias_re=extra_alias_re)
             if is_hist:
                 continue
-            target_reg, cat = _resolve_prefix_to_reg(prefix, node.regulation_name, reg_nospace_map)
+            target_reg, cat = _resolve_prefix_to_reg(prefix, node.regulation_name, reg_nospace_map, doc_aliases=doc_aliases)
             if cat == "external_statute":
                 continue
 
@@ -697,15 +771,36 @@ def build_regulatory_graph(
         deleted_articles[rn] -= active_articles[rn]
         nodes_by_reg[rn] = nodes
 
-    # 전체 본칙 텍스트 인용 엣지 구축
+    # 전체 본칙 텍스트 인용 엣지 구축 (문서별 선언 약칭 심볼 테이블 적용)
     reg_nospace_map = {re.sub(r"\s+", "", r): r for r in nodes_by_reg.keys()}
     text_edges: List[CitationEdge] = []
     for rn, nodes in nodes_by_reg.items():
+        doc_aliases = extract_document_aliases(nodes)
+        extra_alias_re = None
+        # 기본 정규식에 없는 문서 고유 약칭(예: '청산업무규정', '운영규정', '업무규정시행세칙', '회원시스템접속지침') 매칭 패턴 생성
+        builtin_short = {"규정", "세칙", "시행세칙", "법", "법률", "영", "시행령", "시행규칙", "규칙"}
+        custom_pats = []
+        for al in sorted(doc_aliases.keys(), key=len, reverse=True):
+            if len(al) >= 2 and al not in builtin_short:
+                # 공백 유무 유연 매칭 ('업무규정 시행세칙' <-> '업무규정시행세칙')
+                pat = r"\s*".join(re.escape(ch) for ch in al)
+                custom_pats.append(pat)
+        if custom_pats:
+            extra_alias_re = re.compile(r"(?<![가-힣「『])(?:" + "|".join(custom_pats) + r")(?=\s|$)")
+
         for node in nodes:
             if node.is_addendum or node.is_deleted:
                 continue
             ext_set = ext_law_by_clause.get((rn, node.reg_date, node.norm_ref))
-            text_edges.extend(extract_citations_from_clause(node, reg_nospace_map, ext_set))
+            text_edges.extend(
+                extract_citations_from_clause(
+                    node,
+                    reg_nospace_map,
+                    ext_set,
+                    doc_aliases=doc_aliases,
+                    extra_alias_re=extra_alias_re,
+                )
+            )
 
     return RegulatoryGraph(
         reg_dates=reg_dates,
@@ -1082,6 +1177,8 @@ def verify_delegation_completeness(graph: RegulatoryGraph) -> Dict[str, Any]:
                     )
                 )
 
+    reg_nospace_map = {re.sub(r"\s+", "", r): r for r in graph.nodes_by_reg.keys()}
+
     # 공식 링크에서도 시행세칙 -> 모규정 수임 보완
     for lk in graph.official_links_raw:
         if lk["link_type"] != "krx_rule" or lk["is_addendum"] != 0:
@@ -1093,7 +1190,7 @@ def verify_delegation_completeness(graph: RegulatoryGraph) -> Dict[str, Any]:
         if not bm:
             continue
         _, treg, _ = bm
-        if treg != get_partner_reg(sreg):
+        if treg != get_partner_reg(sreg, reg_nospace_map):
             continue
         m_anc = re.match(r"^bon(\d+)(?:_(\d+))?$", lk["target_anchor"] or "")
         if m_anc and not (lk["target_anchor"] == "bon1" and "제1조" not in lk["link_text"]):
@@ -1106,7 +1203,7 @@ def verify_delegation_completeness(graph: RegulatoryGraph) -> Dict[str, Any]:
 
     parent_regs = sorted(r for r in graph.nodes_by_reg if "시행세칙" not in r)
     for parent_reg in parent_regs:
-        partner_reg = get_partner_reg(parent_reg)
+        partner_reg = get_partner_reg(parent_reg, reg_nospace_map)
         if partner_reg not in graph.nodes_by_reg:
             continue
 
@@ -1268,8 +1365,9 @@ def simulate_amendment_impact(
         if edge.target_reg in graph.nodes_by_reg:
             rev_edges[(edge.target_reg, edge.target_base_art)].append(edge)
 
+    reg_nospace_map = {re.sub(r"\s+", "", r): r for r in graph.nodes_by_reg.keys()}
     root = (target_reg, clean_art)
-    partner = get_partner_reg(target_reg)
+    partner = get_partner_reg(target_reg, reg_nospace_map)
 
     visited_art: Set[Tuple[str, str]] = {root}
     queue: deque = deque([(root, 0, [f"{target_reg} {clean_art}"])])
