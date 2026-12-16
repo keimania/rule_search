@@ -5,3 +5,6 @@ pyhwp
 psycopg2-binary
 psycopg[binary]
 sqlalchemy
+requests
+beautifulsoup4
+lxml

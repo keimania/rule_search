@@ -208,3 +208,8 @@ __marimo__/
 
 # Streamlit secrets
 .streamlit/secrets.toml
+
+# SQLite WAL/SHM temp files & large local full-history archives (>100MB GitHub limit)
+*.db-wal
+*.db-shm
+regulation_full_history.db*

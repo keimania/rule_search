@@ -21,10 +21,24 @@ try:
 except ImportError:
     HAS_PYHWP = False
 
+# rule.krx.co.kr 직접 파싱·연혁 동기화 모듈 임포트 시도
+try:
+    from modules.krx_client import KRXRuleClient, CORE_MARKET_REGULATIONS
+    from modules.krx_sync import (
+        ensure_krx_metadata_tables,
+        sync_krx_regulations,
+        sync_single_regulation_history,
+        get_krx_sync_summary,
+    )
+    HAS_KRX_CRAWLER = True
+except Exception:
+    HAS_KRX_CRAWLER = False
+    CORE_MARKET_REGULATIONS = []
+
 # =========================================================
 # 1. 설정 및 상수 정의
 # =========================================================
-DB_FILE = "regulation_master.db"
+DB_FILE = os.environ.get("KRX_SQLITE_DB", "regulation_master.db")
 DATA_DIR = "규정"
 
 MENU_NAMES = {
@@ -1892,6 +1906,11 @@ def init_db():
             pass
     for idx_sql in indexes: cursor.execute(idx_sql)
     clean_legacy_regulation_names(conn)
+    if HAS_KRX_CRAWLER:
+        try:
+            ensure_krx_metadata_tables(conn, is_postgres())
+        except Exception:
+            pass
     conn.commit()
     conn.close()
 
@@ -1949,6 +1968,154 @@ def get_clause_count(reg_name, reg_date):
         return 0
     finally:
         conn.close()
+
+
+@st.cache_data(ttl=1800)
+def get_krx_catalog_live(public_only: bool = True) -> list:
+    """rule.krx.co.kr 공개 규정 카탈로그 실시간 조회 (30분 캐시)."""
+    if not HAS_KRX_CRAWLER:
+        return []
+    client = KRXRuleClient(delay_sec=0.08)
+    return [c.to_dict() for c in client.fetch_catalog(public_only=public_only)]
+
+
+@st.cache_data(ttl=600)
+def get_krx_tables_for_revision(reg_name: str, reg_date: str) -> pd.DataFrame:
+    """rule.krx.co.kr 직접 파싱으로 보존된 구조화 HTML 표 조회."""
+    conn = get_connection()
+    try:
+        q = sql_ph(
+            "SELECT ref_no, is_addendum, table_index, markdown "
+            "FROM krx_regulation_tables "
+            "WHERE regulation_name=? AND reg_date=? "
+            "ORDER BY is_addendum, table_index"
+        )
+        return pd.read_sql(q, conn, params=(reg_name, reg_date))
+    except Exception:
+        return pd.DataFrame()
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=600)
+def get_krx_meta_counts_for_reg(reg_name: str) -> dict:
+    """특정 규정의 DB 적재 연혁 수 vs krx_revision_metadata 발견 연혁 수 요약."""
+    conn = get_connection()
+    res = {"db_dates": 0, "krx_discovered": 0, "krx_synced": 0, "krx_tables": 0, "krx_links": 0}
+    try:
+        cur = conn.cursor()
+        cur.execute(sql_ph("SELECT COUNT(DISTINCT reg_date) FROM regulation_history WHERE regulation_name=?"), (reg_name,))
+        row = cur.fetchone()
+        res["db_dates"] = int(row[0] or 0) if row else 0
+
+        cur.execute(
+            sql_ph(
+                "SELECT COUNT(*), SUM(CASE WHEN is_synced=1 THEN 1 ELSE 0 END) "
+                "FROM krx_revision_metadata WHERE regulation_name=? AND is_canonical_for_date=1 AND effective_date != ''"
+            ),
+            (reg_name,),
+        )
+        row2 = cur.fetchone()
+        if row2:
+            res["krx_discovered"] = int(row2[0] or 0)
+            res["krx_synced"] = int(row2[1] or 0)
+
+        cur.execute(sql_ph("SELECT COUNT(*) FROM krx_regulation_tables WHERE regulation_name=?"), (reg_name,))
+        row3 = cur.fetchone()
+        res["krx_tables"] = int(row3[0] or 0) if row3 else 0
+
+        cur.execute(sql_ph("SELECT COUNT(*) FROM krx_official_links WHERE regulation_name=?"), (reg_name,))
+        row4 = cur.fetchone()
+        res["krx_links"] = int(row4[0] or 0) if row4 else 0
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return res
+
+
+def _render_krx_history_sync_panel(target_reg: str, key_prefix: str):
+    """메뉴 2·4에서 선택한 규정의 과거 전체 연혁(2005~현재)을 rule.krx.co.kr에서 원클릭 동기화하는 패널."""
+    if not HAS_KRX_CRAWLER or not target_reg:
+        return
+
+    meta_info = get_krx_meta_counts_for_reg(target_reg)
+    badge = (
+        f" (현재 DB {meta_info['db_dates']}개 / 포털 확인 {meta_info['krx_discovered']}개)"
+        if meta_info["krx_discovered"] > 0
+        else f" (현재 DB {meta_info['db_dates']}개)"
+    )
+    with st.expander(f"🌐 rule.krx.co.kr 과거 연혁 직접 가져오기{badge}", expanded=False):
+        st.caption(
+            "한국거래소 법무포털(`rule.krx.co.kr`) HTML 원문을 직접 파싱하여 **2005년 제정본부터 최신 개정본까지 과거 연혁 전체**를 "
+            "기존 검색 DB에 바로 추가합니다. (이미 적재된 일자는 자동 건너뜀)"
+        )
+        hc1, hc2, hc3 = st.columns([1.4, 1.4, 1.2], vertical_alignment="bottom")
+        with hc1:
+            hist_opt = st.selectbox(
+                "수집 범위",
+                ["전체 과거 연혁 (2005~현재)", "최근 20개 연혁", "최근 10개 연혁", "최신 1개만"],
+                key=f"{key_prefix}_krx_hist_opt",
+            )
+        with hc2:
+            upgrade_opt = st.checkbox(
+                "기존 HWP 일자도 HTML·표 파싱본으로 업그레이드",
+                value=False,
+                key=f"{key_prefix}_krx_upgrade",
+            )
+        with hc3:
+            run_krx_btn = st.button(
+                "📥 포털 연혁 동기화",
+                type="primary",
+                width="stretch",
+                key=f"{key_prefix}_krx_run",
+            )
+
+        if run_krx_btn:
+            mode = "latest" if hist_opt == "최신 1개만" else "all"
+            max_rev = 20 if hist_opt == "최근 20개 연혁" else (10 if hist_opt == "최근 10개 연혁" else None)
+            prog_bar = st.progress(0.0)
+            status_box = st.empty()
+
+            def _ui_cb(ev: dict):
+                status_box.caption(f"⏳ {ev.get('message', '')}")
+                if ev.get("phase") == "sync_revision" and ev.get("rev_total"):
+                    prog_bar.progress(min(1.0, ev["rev_idx"] / max(1, ev["rev_total"])))
+
+            try:
+                res = sync_single_regulation_history(
+                    target_reg,
+                    conn_factory=get_connection,
+                    is_pg=is_postgres(),
+                    history_mode=mode,
+                    max_revisions=max_rev,
+                    upgrade_existing=upgrade_opt,
+                    progress_cb=_ui_cb,
+                )
+                prog_bar.empty()
+                status_box.empty()
+                clear_db_cache()
+                ins_n = res["pg_inserted"] if is_postgres() else res["sqlite_inserted"]
+                upd_n = res["pg_updated"] if is_postgres() else res["sqlite_updated"]
+                skp_n = res["pg_skipped"] if is_postgres() else res["sqlite_skipped"]
+                rows_n = res["pg_rows"] if is_postgres() else res["sqlite_rows"]
+                msg = (
+                    f"✅ **{target_reg}** 동기화 완료 ({res['elapsed_sec']}초): "
+                    f"포털 전체 {res['revisions_discovered']}개 연혁 중 신규 **{ins_n}건** · 갱신 **{upd_n}건** · "
+                    f"건너뜀 {skp_n}건 (적재 조항 {rows_n:,}건, HTML 표 {res['tables_extracted']}개)"
+                )
+                if res.get("pg_quota_stopped"):
+                    st.warning(f"{msg} — ⚠️ Supabase 안전 용량 상한({res['pg_size_mb']} MB)에 도달해 일부 중단되었습니다.")
+                else:
+                    st.success(msg)
+                if res.get("errors"):
+                    st.warning(f"일부 오류 {len(res['errors'])}건: {res['errors'][0]}")
+                if ins_n > 0 or upd_n > 0:
+                    st.rerun()
+            except Exception as exc:
+                prog_bar.empty()
+                status_box.empty()
+                st.error(f"❌ rule.krx.co.kr 동기화 실패: {exc}")
 
 def parse_filename_info(filename):
     base_name = os.path.basename(filename)
@@ -3589,6 +3756,118 @@ def _render_sidebar(db_stats: dict, reg_names: list):
         with st.expander("📁 참고 자료 관리 (업로드 · 동기화 · 백업)", expanded=False):
             st.caption("ℹ️ '규정' 폴더의 파일들은 원본 참고 자료 및 백업용입니다. 시스템의 모든 검색과 목록은 DB 실데이터를 기준으로 실시간 동작합니다.")
 
+            # --- (0) rule.krx.co.kr 직접 파싱 · 과거 연혁 자동 동기화 ---
+            if HAS_KRX_CRAWLER:
+                st.markdown("**(0) 🌐 rule.krx.co.kr 직접 파싱 · 과거 연혁 동기화**")
+                st.caption("HWP 수동 다운로드 없이 KRX 법무포털 HTML·표·과거 전체 연혁(2005~현재)을 직접 파싱해 DB에 적재합니다.")
+                krx_scope_label = st.selectbox(
+                    "수집 대상",
+                    [
+                        "특정 규정 선택 (권장 · 전체 연혁)",
+                        "핵심 시장규정 24개 (최신 개정본 동기화)",
+                        "KRX 공개 업무규정 전체 (~90개 · 최신본)",
+                    ],
+                    key="sb_krx_scope",
+                )
+                sb_selected_regs = None
+                sb_scope = "core"
+                sb_hist_mode = "latest"
+                sb_max_rev = None
+
+                if krx_scope_label.startswith("특정 규정"):
+                    if st.button("📋 포털 전체 규정 목록 불러오기 (~100개)", key="sb_krx_load_cat"):
+                        with st.spinner("rule.krx.co.kr 규정 목록을 조회 중입니다..."):
+                            st.session_state["sb_krx_catalog"] = get_krx_catalog_live(public_only=True)
+                    cat_list = st.session_state.get("sb_krx_catalog") or []
+                    reg_choices = [c["regulation_name"] for c in cat_list] if cat_list else list(CORE_MARKET_REGULATIONS)
+                    sb_selected_regs = st.multiselect(
+                        "동기화할 규정 선택",
+                        reg_choices,
+                        default=[PREFERRED_REG_NAME] if PREFERRED_REG_NAME in reg_choices else reg_choices[:1],
+                        key="sb_krx_reg_multi",
+                    )
+                    sb_depth = st.radio(
+                        "연혁 수집 깊이",
+                        ["과거 전체 연혁 (2005~현재)", "최근 15개 연혁", "최신 1개만"],
+                        horizontal=False,
+                        key="sb_krx_depth",
+                    )
+                    sb_hist_mode = "latest" if sb_depth == "최신 1개만" else "all"
+                    sb_max_rev = 15 if sb_depth == "최근 15개 연혁" else None
+                elif krx_scope_label.startswith("핵심 시장규정"):
+                    sb_scope = "core"
+                    sb_hist_mode = "latest"
+                else:
+                    sb_scope = "market"
+                    sb_hist_mode = "latest"
+
+                sb_upgrade_hwp = st.checkbox(
+                    "기존 HWP 적재 일자도 웹 HTML·표 파싱본으로 업그레이드",
+                    value=False,
+                    key="sb_krx_upgrade",
+                )
+
+                if st.button("🌐 rule.krx.co.kr 직접 파싱 실행", type="primary", key="sb_krx_run_btn"):
+                    if krx_scope_label.startswith("특정 규정") and not sb_selected_regs:
+                        st.warning("최소 1개 이상의 규정을 선택해주세요.")
+                    else:
+                        pbar = st.progress(0.0)
+                        sbox = st.empty()
+
+                        def _sb_cb(ev: dict):
+                            sbox.caption(f"⏳ {ev.get('message', '')}")
+                            if ev.get("phase") == "sync_revision" and ev.get("rev_total"):
+                                base = (ev.get("reg_idx", 1) - 1) / max(1, ev.get("reg_total", 1))
+                                part = (ev.get("rev_idx", 0) / max(1, ev.get("rev_total", 1))) / max(1, ev.get("reg_total", 1))
+                                pbar.progress(min(1.0, base + part))
+                            elif ev.get("phase") == "discover" and ev.get("reg_total"):
+                                pbar.progress(min(1.0, (ev.get("reg_idx", 1) - 1) / max(1, ev.get("reg_total", 1))))
+
+                        try:
+                            if is_postgres():
+                                krx_res = sync_krx_regulations(
+                                    pg_conn_factory=get_connection,
+                                    scope=sb_scope,
+                                    reg_names=sb_selected_regs,
+                                    history_mode=sb_hist_mode,
+                                    max_revisions=sb_max_rev,
+                                    upgrade_existing=sb_upgrade_hwp,
+                                    progress_cb=_sb_cb,
+                                )
+                            else:
+                                krx_res = sync_krx_regulations(
+                                    sqlite_path=DB_FILE,
+                                    scope=sb_scope,
+                                    reg_names=sb_selected_regs,
+                                    history_mode=sb_hist_mode,
+                                    max_revisions=sb_max_rev,
+                                    upgrade_existing=sb_upgrade_hwp,
+                                    progress_cb=_sb_cb,
+                                )
+                            pbar.empty()
+                            sbox.empty()
+                            clear_db_cache()
+                            ins_n = krx_res["pg_inserted"] if is_postgres() else krx_res["sqlite_inserted"]
+                            upd_n = krx_res["pg_updated"] if is_postgres() else krx_res["sqlite_updated"]
+                            skp_n = krx_res["pg_skipped"] if is_postgres() else krx_res["sqlite_skipped"]
+                            rows_n = krx_res["pg_rows"] if is_postgres() else krx_res["sqlite_rows"]
+                            st.success(
+                                f"✅ 완료 ({krx_res['elapsed_sec']}초) — 신규 {ins_n}건 · 갱신 {upd_n}건 · "
+                                f"건너뜀 {skp_n}건 ({rows_n:,}조항, 표 {krx_res['tables_extracted']}개)"
+                            )
+                            if krx_res.get("pg_quota_stopped"):
+                                st.warning(f"⚠️ Supabase 용량 안전 상한({krx_res['pg_size_mb']} MB) 도달로 추가 적재를 안전 중단했습니다.")
+                            if krx_res.get("errors"):
+                                st.warning(f"오류 {len(krx_res['errors'])}건: {krx_res['errors'][0]}")
+                            if ins_n > 0 or upd_n > 0:
+                                st.button("🔄 최신 데이터 즉시 반영", on_click=st.rerun, key="sb_krx_rerun")
+                        except Exception as exc:
+                            pbar.empty()
+                            sbox.empty()
+                            st.error(f"❌ KRX 직접 파싱 오류: {exc}")
+
+                st.markdown("---")
+
             # --- (1) 파일 업로드 → 자동 DB 등록 (원스톱) ---
             st.markdown("**(1) 신규 파일 업로드 → DB 자동 등록**")
 
@@ -3841,6 +4120,7 @@ def _render_menu2(reg_names: list, default_reg_index: int):
     if "m2_reg" not in st.session_state or st.session_state["m2_reg"] not in reg_names:
         st.session_state["m2_reg"] = reg_names[default_reg_index]
     target = st.selectbox("규정 선택", reg_names, key="m2_reg")
+    _render_krx_history_sync_panel(target, key_prefix="m2")
     df_dates = get_menu2_history(target)
     dates = df_dates["개정일자"].tolist() if not df_dates.empty else []
 
@@ -4020,6 +4300,16 @@ def _render_menu3(reg_names: list, default_reg_index: int):
         st.warning("해당 일자의 조문 데이터가 없습니다.")
         return
 
+    # rule.krx.co.kr 직접 파싱으로 추출된 구조화 HTML 표가 있는 경우 선택 열람 지원
+    krx_tbl_df = get_krx_tables_for_revision(a_reg, a_date)
+    if not krx_tbl_df.empty:
+        with st.expander(f"📊 원문 HTML 구조화 표 보기 ({len(krx_tbl_df)}건)", expanded=False):
+            for _, tr in krx_tbl_df.iterrows():
+                sec_lbl = "부칙" if int(tr.get("is_addendum") or 0) == 1 else "본칙"
+                st.markdown(f"**[{sec_lbl} · {tr['ref_no']}] 표 #{int(tr['table_index'])}**")
+                st.markdown(tr["markdown"])
+                st.markdown("---")
+
     # 본칙/부칙 필터 및 조항 목차 점프 바
     nav1, nav2 = st.columns([1.6, 2.4], vertical_alignment="bottom")
     with nav1:
@@ -4152,6 +4442,8 @@ def _render_menu4(reg_names: list, default_reg_index: int):
         with c2:
             ref = st.text_input("조항 번호", key="m4_ref", placeholder="예: 제20조의2, 20-2, 제2조제22항, 제25조")
         search_btn = st.form_submit_button("히스토리 검색", type="primary")
+
+    _render_krx_history_sync_panel(target, key_prefix="m4")
 
     if search_btn and ref and ref.strip():
         st.session_state["m4_active"] = {"reg": target, "ref": ref.strip()}

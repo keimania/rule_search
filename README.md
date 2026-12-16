@@ -1,7 +1,7 @@
 # KRX Regulation Search Dashboard (한국거래소 규정 검색 시스템)
 
 이 프로젝트는 한국거래소(KRX)의 규정 및 시행세칙을 효율적으로 관리하고 검색·비교하기 위한 **Python Streamlit 기반의 법규 분석 대시보드**입니다.
-HWP/TXT/CSV 형식의 규정 파일을 정밀 파싱하여 클라우드 및 로컬 DB에 구축하고, 웹 인터페이스를 통해 조항별 개정 신구대조표, 통합 검색, 고정밀 상호 인용(역참조·정방향) 분석, 시장 간 규정 병렬 비교 기능을 제공합니다.
+**한국거래소 법무포털(`rule.krx.co.kr`) HTML·표·공식 참조 링크·과거 전체 연혁(2005년 제정본~최신본)을 직접 파싱**하거나 기존 HWP/TXT/CSV 파일을 변환하여 클라우드(Supabase) 및 로컬 DB에 구축하고, 웹 인터페이스를 통해 조항별 개정 신구대조표, 통합 검색, 고정밀 상호 인용(역참조·정방향) 분석, 시장 간 규정 병렬 비교 기능을 제공합니다.
 
 ## 🌐 웹에서 바로 실행하기 (Live Demo)
 복잡한 설치 과정 없이 아래 링크를 클릭하면 웹 브라우저에서 바로 규정 검색 시스템을 사용할 수 있습니다.
@@ -12,6 +12,9 @@ HWP/TXT/CSV 형식의 규정 파일을 정밀 파싱하여 클라우드 및 로�
 
 ## 📌 주요 기능 (Features)
 
+* **🌐 `rule.krx.co.kr` 직접 파싱 & 과거 전체 연혁 자동 수집 (신규)**:
+  * HWP 수동 다운로드 없이 KRX 법무포털의 세션/CSRF 인증, 전체 공개 규정 카탈로그(~100개), **2005년 제정본부터 최신 개정본까지의 전체 과거 연혁**, 시맨틱 DOM(편·장·절·조·항·호·목·본칙/부칙), **HTML 원본 표(`<table>` -> JSON/Markdown)**, **공식 법령 참조 링크(`<a class="lawlk">`)**, **원문 SHA-256 해시**를 직접 수집·파싱
+  * 사이드바 `(0) rule.krx.co.kr 직접 파싱`, 메뉴 2/4 원클릭 **"과거 연혁 직접 가져오기"**, 메뉴 3 **원문 HTML 구조화 표 보기**, GitHub Actions 일일 자동 동기화 및 용량 안전 가드(Supabase 450MB / GitHub 90MB) 내장
 * **클라우드 + 로컬 하이브리드 DB & 보안**: Supabase PostgreSQL(RLS 행 단위 보안 적용) 우선 연결 및 오프라인 시 로컬 SQLite 자동 전환, 원스톱 HWP/TXT/CSV 업로드·동기화 및 로컬 DB VACUUM 최적화
 * **1~50항 전 구간 호환 & HWP 깨진 특수문자 자동 복원**: `①`~`㊿` 원문자와 `1`~`50` 아라비아 숫자 항 상호 호환 검색, `pyhwp` 변환 시 깨진 레거시 HNC 기호(`(-1)`, `·`, `⑯`~`㉙` 등) 실시간 자동 복원
 * **고속 본칙·부칙 정밀 분리 엔진**: 문서 내 조항 단조 증가 경계(`cutoff_id`)를 인덱스 스캔으로 산출하여 부분 조항 조회 시에도 본칙과 부칙·별지서식을 100% 정확히 분리
@@ -58,11 +61,31 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-### 2. 파일 업로드 및 자동 동기화
+### 2. `rule.krx.co.kr` 직접 파싱 및 과거 전체 연혁 수집
+* **웹 UI 원클릭 동기화**:
+  * 사이드바 `📁 참고 자료 관리` ➜ `(0) 🌐 rule.krx.co.kr 직접 파싱` 또는 메뉴 2·4 상단 **"🌐 rule.krx.co.kr 과거 연혁 직접 가져오기"**에서 원하는 규정의 2005년~현재 전체 과거 연혁을 즉시 DB에 적재
+* **CLI 대량 수집 (`scripts/crawl_krx.py`)**:
+  ```bash
+  # 공개 KRX 규정 목록 및 예상 누적 연혁 수 확인
+  python scripts/crawl_krx.py --list --scope core
+
+  # 특정 규정의 2005년 제정본 ~ 최신본 과거 전체 연혁 수집 (SQLite + Supabase)
+  python scripts/crawl_krx.py --reg "유가증권시장 업무규정" --history all
+
+  # 핵심 24개 시장 규정 전체 과거 연혁(~1,440개 연혁) 로컬 전용 아카이브 DB 구축
+  python scripts/crawl_krx.py --scope core --history all --target sqlite --db-file regulation_full_history.db
+  KRX_SQLITE_DB=regulation_full_history.db streamlit run app.py
+
+  # KRX 공개 업무규정 전체(~90개) 최신본 증분 동기화
+  python scripts/crawl_krx.py --scope market --history latest
+  ```
+
+### 3. HWP/TXT/CSV 파일 업로드 및 기존 파이프라인 동기화
 * **웹 UI 원스톱 업로드**: 사이드바 `📁 참고 자료 관리`에서 `규정명_전문_YYYYMMDD.hwp` (`.txt`, `.csv` 포함) 파일을 업로드하면 변환 및 DB 적재가 한 번에 완료됩니다.
 * **CLI / GitHub Actions 일괄 동기화**:
   ```bash
-  python scripts/sync_regulations.py
+  python scripts/sync_regulations.py              # 기존 로컬 HWP -> TXT -> CSV -> DB 동기화
+  python scripts/sync_regulations.py --from-krx   # HWP 동기화 + rule.krx.co.kr 직접 파싱 연계
   ```
 
 ---
@@ -71,8 +94,17 @@ streamlit run app.py
 
 ```text
 rule_search/
-├── app.py                        # Streamlit 메인 애플리케이션 (Menu 1~8 통합)
-├── scripts/sync_regulations.py   # CLI 및 GitHub Actions 자동 동기화 파이프라인
+├── app.py                        # Streamlit 메인 애플리케이션 (Menu 1~8 + KRX 직접 연혁 동기화 UI)
+├── modules/
+│   ├── krx_client.py             # rule.krx.co.kr 세션·CSRF·카탈로그·전체 과거 연혁 HTTP 클라이언트
+│   ├── krx_html_parser.py        # KRX HTML DOM 정밀 파서 (본칙/부칙·HTML 표·공식 참조 링크·별표)
+│   └── krx_sync.py               # SQLite/Supabase 증분 동기화 및 용량 안전 가드 엔진
+├── scripts/
+│   ├── crawl_krx.py              # rule.krx.co.kr 직접 파싱 · 과거 전체 연혁 수집 CLI
+│   └── sync_regulations.py       # HWP 및 KRX 직접 파싱 통합 동기화 파이프라인
+├── tests/
+│   ├── test_krx_direct_parser.py # KRX HTML 파서·연혁 추출·DB 동기화 단위 테스트
+│   └── test_app_regression.py    # 기존 메뉴 1~8 검색·분석 무회귀 검증 테스트
 ├── hwp_to_txt.py                 # HWP -> TXT 일괄 변환 CLI 스크립트
 ├── 규정_txt_to_csv.py             # TXT -> CSV 표준 법령 파서 모듈 및 CLI 스크립트
 ├── migrate_to_supabase.py        # 로컬 SQLite -> Supabase 클라우드 마이그레이션 도구

@@ -428,9 +428,50 @@ def run_pipeline(force: bool = False, db_url_override: str = None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="규정 HWP -> TXT -> CSV -> DB 자동 동기화")
+    parser = argparse.ArgumentParser(description="규정 HWP -> TXT -> CSV -> DB 및 rule.krx.co.kr 직접 파싱 자동 동기화")
     parser.add_argument("--force", action="store_true", help="기존 데이터가 있어도 강제 재파싱 및 재적재")
     parser.add_argument("--db-url", type=str, default=None, help="Supabase DB URL (미지정 시 환경변수 또는 secrets.toml 참조)")
+    parser.add_argument("--from-krx", action="store_true", help="rule.krx.co.kr 직접 파싱 동기화를 함께 실행")
+    parser.add_argument("--krx-only", action="store_true", help="로컬 HWP 단계를 건너뛰고 rule.krx.co.kr 직접 파싱만 실행")
+    parser.add_argument("--scope", choices=["core", "market", "all"], default="core", help="KRX 직접 파싱 범위 (기본: core)")
+    parser.add_argument("--history", choices=["all", "latest"], default="all", help="KRX 연혁 수집 깊이 (기본: all)")
+    parser.add_argument("--reg", action="append", dest="regs", default=None, help="특정 KRX 규정명 필터 (복수 가능)")
+    parser.add_argument("--since", type=str, default=None, help="지정 시행일(YYYYMMDD) 이후 연혁만 수집")
+    parser.add_argument("--max-revisions", type=int, default=None, help="규정당 최대 최신 N개 연혁 제한")
+    parser.add_argument("--upgrade-existing", action="store_true", help="기존 HWP 적재분도 웹 HTML 파싱본으로 업그레이드")
+    parser.add_argument("--supabase-max-mb", type=float, default=450.0, help="Supabase DB 용량 안전 상한(MB, 0=무제한)")
     args = parser.parse_args()
 
-    run_pipeline(force=args.force, db_url_override=args.db_url)
+    if not args.krx_only:
+        run_pipeline(force=args.force, db_url_override=args.db_url)
+
+    if args.from_krx or args.krx_only:
+        from modules.krx_sync import sync_krx_regulations
+
+        raw_url = get_db_url(args.db_url)
+        pg_url = None
+        if raw_url:
+            t_res = test_supabase_connection(raw_url)
+            if t_res["success"]:
+                pg_url = t_res["url"]
+
+        print("\n🌐 rule.krx.co.kr 직접 파싱 · 연혁 동기화 연계 실행...")
+        krx_sum = sync_krx_regulations(
+            sqlite_path=DB_FILE,
+            pg_url=pg_url,
+            scope=args.scope,
+            reg_names=args.regs,
+            history_mode=args.history,
+            since_date=args.since,
+            max_revisions=args.max_revisions,
+            upgrade_existing=args.upgrade_existing,
+            force=args.force,
+            supabase_max_mb=args.supabase_max_mb,
+            progress_cb=lambda ev: print(f"  {ev.get('message', '')}") if ev.get("phase") == "discover" else None,
+        )
+        print(
+            f"✅ KRX 직접 파싱 완료: 대상 {krx_sum['target_regulations']}개 규정 / "
+            f"SQLite 신규 {krx_sum['sqlite_inserted']}·갱신 {krx_sum['sqlite_updated']} / "
+            f"Supabase 신규 {krx_sum['pg_inserted']}·갱신 {krx_sum['pg_updated']} "
+            f"(표 {krx_sum['tables_extracted']}개, 공식링크 {krx_sum['links_extracted']}개)"
+        )
