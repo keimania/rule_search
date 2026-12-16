@@ -35,6 +35,17 @@ except Exception:
     HAS_KRX_CRAWLER = False
     CORE_MARKET_REGULATIONS = []
 
+# 규정 무결성 정적 형식검증(Phase 2) 모듈 임포트 시도
+try:
+    from modules.rule_verifier import (
+        run_full_verification,
+        simulate_amendment_impact,
+        export_verification_to_lean4,
+    )
+    HAS_RULE_VERIFIER = True
+except Exception:
+    HAS_RULE_VERIFIER = False
+
 # =========================================================
 # 1. 설정 및 상수 정의
 # =========================================================
@@ -50,6 +61,7 @@ MENU_NAMES = {
     "6": "6. 통합 키워드 검색",
     "7": "7. 조항 인용(역참조) 검색",
     "8": "8. 시장 간 규정 비교",
+    "9": "9. 규정 무결성 정적 검증",
 }
 
 PREFERRED_REG_NAME = "유가증권시장 업무규정"
@@ -5240,6 +5252,364 @@ def _render_menu8(reg_names: list):
         st.dataframe(pd.DataFrame(flat_list), width="stretch", height=600, hide_index=True)
 
 
+@st.cache_data(ttl=600)
+def get_menu9_verification_report():
+    """메뉴 9: 전체 규정 최신본 대상 4대 정적 형식검증 리포트 (캐싱)."""
+    if not HAS_RULE_VERIFIER:
+        return None
+    conn = get_connection()
+    try:
+        return run_full_verification(conn)
+    finally:
+        conn.close()
+
+
+def export_verification_report_to_excel(report: dict) -> bytes:
+    """메뉴 9 정적 형식검증 통합 리포트를 다중 시트 엑셀(.xlsx)로 변환."""
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        s = report["summary"]
+        sum_df = pd.DataFrame([{"검증 항목": k, "값": v} for k, v in s.items()])
+        _write_formatted_sheet(writer, sum_df, "0_검증요약")
+
+        ref_rows = [
+            {
+                "심각도": i.severity,
+                "유형": i.category,
+                "출처": "포털 공식링크" if i.evidence == "official_link" else "텍스트 인용",
+                "인용 규정": i.source_reg,
+                "인용 조항": i.source_ref,
+                "대상 규정": i.target_reg,
+                "대상 조항": i.target_ref,
+                "진단 내용": i.message,
+                "본문 발췌": i.snippet,
+            }
+            for i in report["reference_issues"]
+        ]
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(ref_rows) if ref_rows else pd.DataFrame([{"안내": "검출된 참조 결함이 없습니다."}]),
+            "1_참조무결성",
+        )
+
+        pair_df = pd.DataFrame(report["delegation"]["pair_summaries"])
+        _write_formatted_sheet(writer, pair_df, "2_위임커버리지")
+
+        unimpl_rows = [
+            {
+                "상위규정": f.parent_reg,
+                "위임 조항": f.parent_ref,
+                "조명": f.parent_title,
+                "파트너 시행세칙": f.partner_reg,
+                "본문 발췌": f.snippet,
+            }
+            for f in report["delegation"]["findings"]
+            if f.status == "UNIMPLEMENTED"
+        ]
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(unimpl_rows) if unimpl_rows else pd.DataFrame([{"안내": "미수임 위임 조항이 없습니다."}]),
+            "3_미수임위임",
+        )
+
+        cyc_rows = [
+            {
+                "심각도": c.severity,
+                "유형": c.cycle_type,
+                "노드수": c.length,
+                "관련 규정": ", ".join(c.regulations),
+                "대표 순환 경로": " → ".join(c.path),
+                "설명": c.message,
+            }
+            for c in report["cycles"]
+        ]
+        _write_formatted_sheet(
+            writer,
+            pd.DataFrame(cyc_rows) if cyc_rows else pd.DataFrame([{"안내": "순환 참조가 없습니다."}]),
+            "4_순환참조SCC",
+        )
+    return out.getvalue()
+
+
+def _render_menu9(reg_names: list, default_reg_index: int):
+    st.subheader("🛡️ 규정 무결성 정적 검증 (Formal Static Verifier)")
+    st.caption(
+        "전체 규정 최신본의 본칙 조항과 `rule.krx.co.kr` 공식 링크를 그래프 모델로 구축하여 "
+        "**① 깨진·삭제 조문 참조 ② 규정↔세칙 위임 누락 ③ 순환 참조(Tarjan SCC) ④ 개정 연쇄 영향도 ⑤ Lean 4 형식명세**를 정적 검증합니다."
+    )
+    if not HAS_RULE_VERIFIER:
+        st.error("정적 검증 모듈(`modules/rule_verifier.py`)을 로드할 수 없습니다.")
+        return
+    if not reg_names:
+        st.info("검증할 규정 데이터가 없습니다.")
+        return
+
+    with st.spinner("전체 규정 참조 그래프를 구축하고 5대 정적 형식검증을 실행 중입니다..."):
+        report = get_menu9_verification_report()
+    if not report:
+        st.warning("검증 리포트를 생성할 수 없습니다.")
+        return
+
+    s = report["summary"]
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("검증 규정 / 본칙", f"{s['regulation_count']}개", f"{s['main_clauses_count']:,}조항")
+    m2.metric("참조 오류 (ERROR)", f"{s['error_count']}건", f"텍스트 {s['text_error_count']} · 포털 {s['official_link_error_count']}", delta_color="inverse")
+    m3.metric("세부 경고 (WARN)", f"{s['warning_count']}건", f"구조 결함 {s['structural_issue_count']}건", delta_color="inverse")
+    m4.metric("위임 커버리지", f"{s['delegation_coverage_pct']}%", f"미수임 의심 {s['unimplemented_delegations']}건")
+    m5.metric("순환 참조 SCC", f"{s['cycle_scc_count']}개", f"주의 {s['cycle_warning_count']}개")
+    m6.metric("구버전 포털링크", f"{s['stale_official_links']:,}건", f"검사 {s['official_links_checked']:,}건")
+
+    dl1, dl2 = st.columns([3, 1], vertical_alignment="center")
+    with dl1:
+        st.caption(
+            f"📌 검사 규모: 활성 조문 **{s['active_articles_count']:,}개** · 삭제 조문 **{s['deleted_articles_count']:,}개** · "
+            f"텍스트 인용 **{s['text_edges_count']:,}건** · 포털 공식 링크 **{s['official_links_checked']:,}건**"
+        )
+    with dl2:
+        st.download_button(
+            "📥 검증 감사 리포트 (.xlsx)",
+            data=export_verification_report_to_excel(report),
+            file_name="KRX_규정_정적검증_감사리포트.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+        )
+
+    tab_ref, tab_del, tab_cyc, tab_imp, tab_lean = st.tabs([
+        f"🚨 참조 무결성 ({s['error_count'] + s['warning_count']})",
+        f"🤝 규정↔세칙 위임 ({s['delegation_coverage_pct']}%)",
+        f"🔄 순환 참조 SCC ({s['cycle_scc_count']})",
+        "💥 개정 영향도 시뮬레이터",
+        "📐 구조 검증 & Lean 4 명세",
+    ])
+
+    # --- Tab 1: 참조 무결성 ---
+    with tab_ref:
+        fc1, fc2, fc3 = st.columns([1.8, 1.2, 1.2])
+        with fc1:
+            flt_reg = st.selectbox("규정 필터", ["전체 규정"] + reg_names, key="m9_ref_reg")
+        with fc2:
+            flt_sev = st.multiselect("심각도", ["ERROR", "WARNING"], default=["ERROR", "WARNING"], key="m9_ref_sev")
+        with fc3:
+            flt_ev = st.radio("검출 출처", ["전체", "텍스트 인용", "포털 공식링크"], horizontal=True, key="m9_ref_ev")
+
+        filtered_issues = []
+        for i in report["reference_issues"]:
+            if flt_reg != "전체 규정" and i.source_reg != flt_reg and i.target_reg != flt_reg:
+                continue
+            if flt_sev and i.severity not in flt_sev:
+                continue
+            if flt_ev == "텍스트 인용" and i.evidence != "text":
+                continue
+            if flt_ev == "포털 공식링크" and i.evidence != "official_link":
+                continue
+            filtered_issues.append(i)
+
+        if not filtered_issues:
+            st.success("✅ 선택한 필터 조건에서 참조 무결성 결함이 발견되지 않았습니다.")
+        else:
+            issue_df = pd.DataFrame([
+                {
+                    "심각도": "🔴 ERROR" if i.severity == "ERROR" else "🟡 WARN",
+                    "결함 유형": i.category,
+                    "출처": "포털 공식링크" if i.evidence == "official_link" else "텍스트 인용",
+                    "인용 규정": i.source_reg,
+                    "인용 조항": i.source_ref,
+                    "대상 규정": i.target_reg,
+                    "대상 조항": i.target_ref,
+                    "진단 내용": i.message,
+                }
+                for i in filtered_issues
+            ])
+            st.dataframe(issue_df, width="stretch", hide_index=True, height=380)
+
+            st.markdown("##### 🔍 상위 주요 결함 상세 및 원클릭 점검")
+            for idx, i in enumerate(filtered_issues[:15]):
+                badge = "🔴 ERROR" if i.severity == "ERROR" else "🟡 WARNING"
+                src_badge = "🌐 포털 공식링크" if i.evidence == "official_link" else "📝 텍스트 인용"
+                with st.container(border=True):
+                    c_txt, c_btn = st.columns([4.2, 1.0], vertical_alignment="center")
+                    with c_txt:
+                        st.markdown(
+                            f"**{badge}** `{i.category}` · {src_badge}  \n"
+                            f"**[{i.source_reg}] {i.source_ref}** ➜ **[{i.target_reg}] {i.target_ref}**  \n"
+                            f"{i.message}"
+                        )
+                        if i.snippet:
+                            st.caption(f"발췌: {i.snippet}")
+                    with c_btn:
+                        if st.button("🔎 원문 보기", key=f"m9_jump_{idx}", width="stretch"):
+                            _navigate_to("5", reg=i.source_reg, date=i.source_date, art=extract_base_article(i.source_ref), auto_run=True)
+
+        if report["stale_official_by_reg"]:
+            with st.expander(f"ℹ️ rule.krx.co.kr 구버전 bookid 링크 현황 ({s['stale_official_links']:,}건)", expanded=False):
+                stale_df = pd.DataFrame(
+                    [{"규정명": k, "구버전 링크 수": v} for k, v in report["stale_official_by_reg"].items()]
+                )
+                st.dataframe(stale_df, width="stretch", hide_index=True)
+
+    # --- Tab 2: 규정 ↔ 세칙 위임 정합성 ---
+    with tab_del:
+        del_data = report["delegation"]
+        st.markdown("##### 📊 상위 규정 ↔ 시행세칙 위임 커버리지 현황")
+        st.dataframe(pd.DataFrame(del_data["pair_summaries"]), width="stretch", hide_index=True)
+
+        unimpl_all = [f for f in del_data["findings"] if f.status == "UNIMPLEMENTED"]
+        parent_opts = ["전체 상위규정"] + sorted({p["상위규정"] for p in del_data["pair_summaries"]})
+        sel_parent = st.selectbox("미수임 의심 조항 필터 (상위규정)", parent_opts, key="m9_del_parent")
+        unimpl_view = [f for f in unimpl_all if sel_parent == "전체 상위규정" or f.parent_reg == sel_parent]
+
+        st.markdown(f"##### ⚠️ 세칙 수임(인용) 미확인 위임 조항 ({len(unimpl_view)}건)")
+        if not unimpl_view:
+            st.success("✅ 선택한 상위 규정의 모든 위임 조항이 파트너 시행세칙에서 수임 확인되었습니다.")
+        else:
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "상위규정": f.parent_reg,
+                        "위임 조항": f.parent_ref,
+                        "조명": f.parent_title,
+                        "파트너 시행세칙": f.partner_reg,
+                        "본문 발췌": f.snippet,
+                    }
+                    for f in unimpl_view
+                ]),
+                width="stretch",
+                hide_index=True,
+                height=360,
+            )
+
+        orphans = del_data.get("orphan_implementations") or []
+        if orphans:
+            st.markdown(f"##### 🔴 고아 수임 조항 (삭제·미존재 모규정 조문 근거: {len(orphans)}건)")
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "시행세칙": o.source_reg,
+                        "세칙 조항": o.source_ref,
+                        "대상 모규정": o.target_reg,
+                        "근거 조항": o.target_ref,
+                        "진단": o.message,
+                    }
+                    for o in orphans
+                ]),
+                width="stretch",
+                hide_index=True,
+            )
+
+    # --- Tab 3: 순환 참조 (Tarjan SCC) ---
+    with tab_cyc:
+        cc1, cc2 = st.columns([2, 1.5], vertical_alignment="center")
+        with cc1:
+            cyc_reg_flt = st.selectbox("규정 필터", ["전체 규정"] + reg_names, key="m9_cyc_reg")
+        with cc2:
+            inc_mutual = st.checkbox("ℹ️ 단순 2-hop 상호참조(INFO) 포함", value=False, key="m9_cyc_mutual")
+
+        cyc_list = [
+            c for c in report["cycles"]
+            if (inc_mutual or c.severity == "WARNING")
+            and (cyc_reg_flt == "전체 규정" or cyc_reg_flt in c.regulations)
+        ]
+        if not cyc_list:
+            st.success("✅ 해당 조건에서 주의가 필요한 순환 참조 고리가 발견되지 않았습니다.")
+        else:
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "심각도": "🟡 WARN" if c.severity == "WARNING" else "ℹ️ INFO",
+                        "순환 유형": c.cycle_type,
+                        "SCC 조항 수": c.length,
+                        "관련 규정": ", ".join(c.regulations),
+                        "대표 순환 증인 경로": " → ".join(c.path),
+                    }
+                    for c in cyc_list
+                ]),
+                width="stretch",
+                hide_index=True,
+                height=440,
+            )
+
+    # --- Tab 4: 개정 영향도 시뮬레이터 ---
+    with tab_imp:
+        st.markdown("특정 조문을 **삭제하거나 번호를 변경·개정할 경우** 전체 24개 규정에서 연쇄적으로 영향을 받는 모든 조항과 파급 경로를 그래프 도달성(BFS)으로 증명합니다.")
+        with st.form("m9_impact_form", border=False):
+            ic1, ic2, ic3, ic4 = st.columns([2.2, 1.4, 1.0, 1.0], vertical_alignment="bottom")
+            with ic1:
+                imp_reg = st.selectbox("개정 대상 규정", reg_names, index=default_reg_index, key="m9_imp_reg")
+            with ic2:
+                imp_art = st.text_input("개정·삭제 가정 조문", value=DEFAULT_ART_NO, key="m9_imp_art", placeholder="예: 제20조의2, 67")
+            with ic3:
+                imp_depth = st.slider("연쇄 깊이 (hop)", min_value=1, max_value=4, value=3, key="m9_imp_depth")
+            with ic4:
+                run_imp = st.form_submit_button("💥 영향도 증명", type="primary", width="stretch")
+
+        if run_imp and imp_art and imp_art.strip():
+            norm_imp_art = normalize_article_query(imp_art.strip())
+            imp_res = simulate_amendment_impact(report["graph"], imp_reg, norm_imp_art, max_depth=imp_depth)
+            st.session_state["m9_imp_res"] = imp_res
+
+        imp_res = st.session_state.get("m9_imp_res")
+        if imp_res:
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("대상 조문", f"{imp_res['target_art']}", "활성" if imp_res["exists_in_db"] else ("삭제됨" if imp_res["is_currently_deleted"] else "미존재"))
+            k2.metric("1차 직접 영향", f"{imp_res['direct_count']}건")
+            k3.metric("2차+ 연쇄 영향", f"{imp_res['transitive_count']}건")
+            k4.metric("영향 받는 규정 수", f"{len(imp_res['affected_regulations'])}개")
+
+            if imp_res["records"]:
+                imp_df = pd.DataFrame(imp_res["records"])
+                st.dataframe(imp_df, width="stretch", hide_index=True, height=400)
+                st.download_button(
+                    "📥 개정 영향도 엑셀 다운로드",
+                    data=export_dataframe_to_excel(imp_df, sheet_name="개정영향도"),
+                    file_name=f"개정영향도_{imp_res['target_reg'].replace(' ', '_')}_{imp_res['target_art']}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            else:
+                st.info("해당 조문을 인용하는 본칙 조항이 발견되지 않았습니다.")
+
+    # --- Tab 5: 구조 무결성 & Lean 4 형식명세 내보내기 ---
+    with tab_lean:
+        st.markdown("##### 🧱 구조적 정합성 검증 (중복 참조번호 · 불연속 항 · 빈 본문 · 본칙/부칙 순서)")
+        struct_issues = report["structural_issues"]
+        if not struct_issues:
+            st.success("✅ 전체 규정에서 구조적 결함이 0건입니다.")
+        else:
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "심각도": si.severity,
+                        "유형": si.category,
+                        "규정명": si.source_reg,
+                        "조항": si.source_ref,
+                        "내용": si.message,
+                    }
+                    for si in struct_issues
+                ]),
+                width="stretch",
+                hide_index=True,
+            )
+
+        st.markdown("---")
+        st.markdown("##### 📐 Lean 4 형식검증 명세 (`.lean`) 자동 생성")
+        st.caption(
+            "선택한 규정의 활성/삭제 조문과 내부 참조 엣지를 **Lean 4 커널에서 `by decide`로 기계 증명 가능한 `.lean` 모듈**로 변환합니다. "
+            "참조 결함이 0건이면 무결성 정리(`internal_reference_integrity`)가, 결함이 있으면 반례 정리(`reference_integrity_counterexample_exists`)가 자동 생성됩니다."
+        )
+        lc1, lc2 = st.columns([2.5, 1.2], vertical_alignment="bottom")
+        with lc1:
+            lean_reg = st.selectbox("Lean 4 명세 생성 규정", reg_names, index=default_reg_index, key="m9_lean_reg")
+        lean_code = export_verification_to_lean4(report, target_reg=lean_reg)
+        with lc2:
+            st.download_button(
+                "📥 Lean 4 파일 다운로드 (.lean)",
+                data=lean_code.encode("utf-8"),
+                file_name=f"KRX_{lean_reg.replace(' ', '_')}_Verify.lean",
+                mime="text/plain",
+                width="stretch",
+            )
+        st.code(lean_code, language="lean")
+
+
 def render_app():
     """메인 Streamlit 애플리케이션 엔트리포인트"""
     st.set_page_config(page_title="금융 규정 검색 시스템", layout="wide", page_icon="⚡")
@@ -5276,6 +5646,8 @@ def render_app():
         _render_menu7(reg_names, default_reg_index)
     elif menu == MENU_NAMES["8"]:
         _render_menu8(reg_names)
+    elif menu == MENU_NAMES["9"]:
+        _render_menu9(reg_names, default_reg_index)
 
     # 5. 현재 조회 상태를 URL 쿼리 파라미터에 동기화 (북마크 및 공유 링크 지원)
     _sync_query_params(menu)

@@ -26,7 +26,13 @@
 * **5. 조항 상세 조회**: 정밀 조항 경계 매칭(`제20조`와 `제20조의2` 정확 분리), 본칙/부칙 카드 분리, 원문 복사 및 이력/역참조 원클릭 연계
 * **6. 통합 키워드 검색**: 복합 연산자(공백 `AND`, `|` `OR`, `-` `NOT`), **검색 범위 선택(전체 / 조명만 / 조항번호만)**, 본칙 전용 필터, 규정별 분포 필터 및 엑셀/CSV 다운로드
 * **7. 조항 인용(역참조) 및 정방향 분석**: 가지조항/가지호 경계 보호, 연속 열거(`규정 제6조, 제25조`), **대명사 복원(`같은 조 제2항`, `동조 제2항`)**, 조문 범위 인용(`제23조 내지 제25조`), **정방향 인용 인라인 원문 미리보기** 및 다중 시트 엑셀 다운로드
-* **8. 시장 간 규정 비교 (신규)**: 유가증권·코스닥·코넥스·파생상품 등 시장별 주요 규정 프리셋 및 핵심 제도어(`유동성공급`, `공매도` 등)에 대한 **N단 병렬 대조 뷰(Side-by-Side)** 및 병렬 비교표 엑셀 다운로드
+* **8. 시장 간 규정 비교**: 유가증권·코스닥·코넥스·파생상품 등 시장별 주요 규정 프리셋 및 핵심 제도어(`유동성공급`, `공매도` 등)에 대한 **N단 병렬 대조 뷰(Side-by-Side)** 및 병렬 비교표 엑셀 다운로드
+* **9. 🛡️ 규정 무결성 정적 검증 (신규 · Formal Static Verifier)**:
+  * **참조 무결성**: 본칙 텍스트 인용 AST와 `rule.krx.co.kr` 공식 하이퍼링크를 교차 검증해 **삭제 조문·항·호 인용, 미존재 조문 인용, 포털 공식 링크 오연결 및 구버전 `bookid`** 자동 탐지
+  * **규정↔세칙 위임 정합성**: 상위 규정의 `세칙으로 정하는...` 위임 조항 대비 파트너 시행세칙 수임 커버리지(%) 및 미수임·고아 수임 조항 진단
+  * **순환 참조 (Tarjan SCC)**: 규정 간 순환 고리, 정의 순환 참조, 다단계 순환 경로 자동 증명
+  * **개정 영향도 시뮬레이터**: 특정 조문 삭제·개정 가정 시 1~4차 연쇄 파급 경로(Transitive Reachability) 산출 및 다중 시트 감사 리포트 엑셀 내보내기
+  * **Lean 4 형식명세(`.lean`) 자동 생성**: 선택한 규정의 활성/삭제 조문과 내부 참조 엣지를 `by decide` 커널 증명 가능한 Lean 4 코드로 즉시 내보내기
 
 ---
 
@@ -80,7 +86,20 @@ streamlit run app.py
   python scripts/crawl_krx.py --scope market --history latest
   ```
 
-### 3. HWP/TXT/CSV 파일 업로드 및 기존 파이프라인 동기화
+### 3. 규정 무결성 정적 형식검증 CLI (`scripts/verify_rules.py`)
+```bash
+# 전체 24개 규정 최신본 정적 무결성 일괄 검증 (로컬 SQLite 또는 --supabase)
+python scripts/verify_rules.py
+python scripts/verify_rules.py --supabase
+
+# 특정 조문 삭제·개정 시 1~3차 연쇄 영향도 시뮬레이션
+python scripts/verify_rules.py --impact "유가증권시장 업무규정" "제67조" --depth 3
+
+# Lean 4 형식명세(.lean) 및 JSON 감사 리포트 내보내기
+python scripts/verify_rules.py --reg "유가증권시장 업무규정" --export-lean verify_kospi.lean --export-json audit.json
+```
+
+### 4. HWP/TXT/CSV 파일 업로드 및 기존 파이프라인 동기화
 * **웹 UI 원스톱 업로드**: 사이드바 `📁 참고 자료 관리`에서 `규정명_전문_YYYYMMDD.hwp` (`.txt`, `.csv` 포함) 파일을 업로드하면 변환 및 DB 적재가 한 번에 완료됩니다.
 * **CLI / GitHub Actions 일괄 동기화**:
   ```bash
@@ -94,17 +113,20 @@ streamlit run app.py
 
 ```text
 rule_search/
-├── app.py                        # Streamlit 메인 애플리케이션 (Menu 1~8 + KRX 직접 연혁 동기화 UI)
+├── app.py                        # Streamlit 메인 애플리케이션 (Menu 1~9 통합)
 ├── modules/
 │   ├── krx_client.py             # rule.krx.co.kr 세션·CSRF·카탈로그·전체 과거 연혁 HTTP 클라이언트
 │   ├── krx_html_parser.py        # KRX HTML DOM 정밀 파서 (본칙/부칙·HTML 표·공식 참조 링크·별표)
-│   └── krx_sync.py               # SQLite/Supabase 증분 동기화 및 용량 안전 가드 엔진
+│   ├── krx_sync.py               # SQLite/Supabase 증분 동기화 및 용량 안전 가드 엔진
+│   └── rule_verifier.py          # 5대 규정 무결성 정적 형식검증 & Lean 4 명세 생성 엔진
 ├── scripts/
 │   ├── crawl_krx.py              # rule.krx.co.kr 직접 파싱 · 과거 전체 연혁 수집 CLI
+│   ├── verify_rules.py           # 규정 무결성 정적 형식검증 및 개정 영향도·Lean 4 CLI
 │   └── sync_regulations.py       # HWP 및 KRX 직접 파싱 통합 동기화 파이프라인
 ├── tests/
 │   ├── test_krx_direct_parser.py # KRX HTML 파서·연혁 추출·DB 동기화 단위 테스트
-│   └── test_app_regression.py    # 기존 메뉴 1~8 검색·분석 무회귀 검증 테스트
+│   ├── test_rule_verifier.py     # 정적 형식검증(참조·SCC·위임·영향도·Lean 4) 단위 테스트
+│   └── test_app_regression.py    # 기존 메뉴 1~9 검색·분석·검증 무회귀 테스트
 ├── hwp_to_txt.py                 # HWP -> TXT 일괄 변환 CLI 스크립트
 ├── 규정_txt_to_csv.py             # TXT -> CSV 표준 법령 파서 모듈 및 CLI 스크립트
 ├── migrate_to_supabase.py        # 로컬 SQLite -> Supabase 클라우드 마이그레이션 도구

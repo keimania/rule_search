@@ -94,8 +94,17 @@ class TestAppMenuRegression(unittest.TestCase):
         self.assertIn("유가증권시장 업무규정", m8["by_reg"])
         self.assertIn("코스닥시장 업무규정", m8["by_reg"])
 
-        # KRX 직접 파싱 통합 플래그 확인
+        # KRX 직접 파싱 및 정적 형식검증(메뉴 9) 통합 확인
         self.assertTrue(a.HAS_KRX_CRAWLER)
+        self.assertTrue(a.HAS_RULE_VERIFIER)
+        self.assertIn("9", a.MENU_NAMES)
+
+        m9 = a.get_menu9_verification_report()
+        self.assertIsNotNone(m9)
+        self.assertEqual(m9["summary"]["regulation_count"], 24)
+        self.assertGreater(m9["summary"]["text_edges_count"], 5000)
+        xlsx_bytes = a.export_verification_report_to_excel(m9)
+        self.assertGreater(len(xlsx_bytes), 5000)
 
 
 if __name__ == "__main__":

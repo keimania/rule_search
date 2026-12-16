@@ -9,6 +9,12 @@ from modules.krx_sync import (
     sync_single_regulation_history,
     get_krx_sync_summary,
 )
+from modules.rule_verifier import (
+    build_regulatory_graph,
+    run_full_verification,
+    simulate_amendment_impact,
+    export_verification_to_lean4,
+)
 
 __all__ = [
     "KRXRuleClient",
@@ -20,4 +26,8 @@ __all__ = [
     "sync_krx_regulations",
     "sync_single_regulation_history",
     "get_krx_sync_summary",
+    "build_regulatory_graph",
+    "run_full_verification",
+    "simulate_amendment_impact",
+    "export_verification_to_lean4",
 ]
