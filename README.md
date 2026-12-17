@@ -14,7 +14,7 @@
 
 * **🌐 `rule.krx.co.kr` 직접 파싱 & 과거 전체 연혁 자동 수집 (신규)**:
   * HWP 수동 다운로드 없이 KRX 법무포털의 세션/CSRF 인증, 전체 공개 규정 카탈로그(~100개), **2005년 제정본부터 최신 개정본까지의 전체 과거 연혁**, 시맨틱 DOM(편·장·절·조·항·호·목·본칙/부칙), **HTML 원본 표(`<table>` -> JSON/Markdown)**, **공식 법령 참조 링크(`<a class="lawlk">`)**, **원문 SHA-256 해시**를 직접 수집·파싱
-  * 사이드바 `(0) rule.krx.co.kr 직접 파싱`, 메뉴 2/4 원클릭 **"과거 연혁 직접 가져오기"**, 메뉴 3 **원문 HTML 구조화 표 보기**, GitHub Actions 일일 자동 동기화 및 용량 안전 가드(Supabase 450MB / GitHub 90MB) 내장
+  * 사이드바 `(0) rule.krx.co.kr 직접 파싱`, 메뉴 2/4 원클릭 **"과거 연혁 직접 가져오기"**, 메뉴 3 **원문 HTML 구조화 표 보기**, 로컬 수동 동기화 스크립트(`./sync.sh`) 및 용량 안전 가드(Supabase 450MB / GitHub 90MB) 내장
 * **클라우드 + 로컬 하이브리드 DB & 보안**: Supabase PostgreSQL(RLS 행 단위 보안 적용) 우선 연결 및 오프라인 시 로컬 SQLite 자동 전환, 원스톱 HWP/TXT/CSV 업로드·동기화 및 로컬 DB VACUUM 최적화
 * **1~50항 전 구간 호환 & HWP 깨진 특수문자 자동 복원**: `①`~`㊿` 원문자와 `1`~`50` 아라비아 숫자 항 상호 호환 검색, `pyhwp` 변환 시 깨진 레거시 HNC 기호(`(-1)`, `·`, `⑯`~`㉙` 등) 실시간 자동 복원
 * **고속 본칙·부칙 정밀 분리 엔진**: 문서 내 조항 단조 증가 경계(`cutoff_id`)를 인덱스 스캔으로 산출하여 부분 조항 조회 시에도 본칙과 부칙·별지서식을 100% 정확히 분리
@@ -72,9 +72,16 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-### 2. `rule.krx.co.kr` 직접 파싱 및 과거 전체 연혁 수집
-* **웹 UI 원클릭 동기화**:
-  * 사이드바 `📁 참고 자료 관리` ➜ `(0) 🌐 rule.krx.co.kr 직접 파싱` 또는 메뉴 2·4 상단 **"🌐 rule.krx.co.kr 과거 연혁 직접 가져오기"**에서 원하는 규정의 2005년~현재 전체 과거 연혁을 즉시 DB에 적재
+### 2. `rule.krx.co.kr` 직접 파싱 및 과거 전체 연혁 수집 (로컬 수동 실행)
+> `rule.krx.co.kr`은 해외 IP 접속을 차단(Akamai `403`)하므로, GitHub Actions 정기 자동 동기화는 비활성화되어 있습니다. 필요할 때 한국 IP 로컬 환경에서 아래 방법 중 하나로 실행하세요. (Supabase가 설정되어 있으면 라이브 Streamlit 웹 앱에도 즉시 반영됩니다.)
+
+* **로컬 원커맨드 수동 동기화 (`./sync.sh`, 권장)**:
+  ```bash
+  ./sync.sh         # 전체 공개 KRX 규정(94개) 최신본을 로컬 SQLite + Supabase에 동기화
+  ./sync.sh --push  # 동기화 후 변경된 regulation_master.db(90MB 미만 시)도 GitHub에 커밋·푸시
+  ```
+* **로컬 웹 UI 원클릭 동기화 (`./run.sh` 실행 시)**:
+  * 사이드바 `📁 참고 자료 관리` ➜ `(0) 🌐 rule.krx.co.kr 직접 파싱` 또는 메뉴 2·4 상단 **"🌐 rule.krx.co.kr 과거 연혁 직접 가져오기"**에서 원하는 규정의 2005년~현재 전체 과거 연혁을 즉시 DB에 적재 (Streamlit Cloud 등 해외 호스팅 환경에서는 직접 파싱 대신 `(1) 신규 파일 업로드`를 사용)
 * **CLI 대량 수집 (`scripts/crawl_krx.py`)**:
   ```bash
   # 공개 KRX 규정 목록 및 예상 누적 연혁 수 확인
@@ -155,6 +162,7 @@ rule_search/
 ├── 규정_txt_to_csv.py             # TXT -> CSV 표준 법령 파서 모듈 및 CLI 스크립트
 ├── migrate_to_supabase.py        # 로컬 SQLite -> Supabase 클라우드 마이그레이션 도구
 ├── run.sh / run.bat              # 앱 실행 스크립트 (Mac·Linux / Windows)
+├── sync.sh                       # KRX 규정 로컬 수동 동기화 스크립트 (한국 IP 전용)
 ├── regulation_master.db          # 로컬 SQLite 백업 DB (전체 93개 공개 규정)
 ├── requirements.txt              # 의존성 패키지 목록 (z3-solver 포함)
 └── 규정/                          # 규정 원본·변환 데이터 폴더 (HWP, TXT, CSV)

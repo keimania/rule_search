@@ -2080,7 +2080,7 @@ def _render_krx_history_sync_panel(target_reg: str, key_prefix: str):
     with st.expander(f"🌐 rule.krx.co.kr 과거 연혁 직접 가져오기{badge}", expanded=False):
         st.caption(
             "한국거래소 법무포털(`rule.krx.co.kr`) HTML 원문을 직접 파싱하여 **2005년 제정본부터 최신 개정본까지 과거 연혁 전체**를 "
-            "기존 검색 DB에 바로 추가합니다. (이미 적재된 일자는 자동 건너뜀)"
+            "기존 검색 DB에 바로 추가합니다. (이미 적재된 일자는 자동 건너뜀 · 한국 IP 로컬 `./run.sh` 실행 전용)"
         )
         hc1, hc2, hc3 = st.columns([1.4, 1.4, 1.2], vertical_alignment="bottom")
         with hc1:
@@ -3791,13 +3791,17 @@ def _render_sidebar(db_stats: dict, reg_names: list):
             # --- (0) rule.krx.co.kr 직접 파싱 · 과거 연혁 자동 동기화 ---
             if HAS_KRX_CRAWLER:
                 st.markdown("**(0) 🌐 rule.krx.co.kr 직접 파싱 · 과거 연혁 동기화**")
-                st.caption("HWP 수동 다운로드 없이 KRX 법무포털 HTML·표·과거 전체 연혁(2005~현재)을 직접 파싱해 DB에 적재합니다.")
+                st.caption(
+                    "HWP 수동 다운로드 없이 KRX 법무포털 HTML·표·과거 전체 연혁(2005~현재)을 직접 파싱해 DB에 적재합니다. "
+                    "(해외 IP 차단으로 한국 IP 로컬 `./run.sh` 실행 시에만 동작하며, 웹(Streamlit Cloud) 이용 시에는 로컬 `./sync.sh` 또는 아래 파일 업로드를 사용하세요.)"
+                )
                 krx_scope_label = st.selectbox(
                     "수집 대상",
                     [
                         "특정 규정 선택 (권장 · 전체 연혁)",
                         "핵심 시장규정 24개 (최신 개정본 동기화)",
                         "KRX 공개 업무규정 전체 (~90개 · 최신본)",
+                        "KRX 공개 규정 전체 (94개 · 최신본)",
                     ],
                     key="sb_krx_scope",
                 )
@@ -3809,7 +3813,10 @@ def _render_sidebar(db_stats: dict, reg_names: list):
                 if krx_scope_label.startswith("특정 규정"):
                     if st.button("📋 포털 전체 규정 목록 불러오기 (~100개)", key="sb_krx_load_cat"):
                         with st.spinner("rule.krx.co.kr 규정 목록을 조회 중입니다..."):
-                            st.session_state["sb_krx_catalog"] = get_krx_catalog_live(public_only=True)
+                            try:
+                                st.session_state["sb_krx_catalog"] = get_krx_catalog_live(public_only=True)
+                            except Exception as exc:
+                                st.error(f"❌ KRX 규정 목록 조회 오류: {exc}")
                     cat_list = st.session_state.get("sb_krx_catalog") or []
                     reg_choices = [c["regulation_name"] for c in cat_list] if cat_list else list(CORE_MARKET_REGULATIONS)
                     sb_selected_regs = st.multiselect(
@@ -3828,6 +3835,9 @@ def _render_sidebar(db_stats: dict, reg_names: list):
                     sb_max_rev = 15 if sb_depth == "최근 15개 연혁" else None
                 elif krx_scope_label.startswith("핵심 시장규정"):
                     sb_scope = "core"
+                    sb_hist_mode = "latest"
+                elif krx_scope_label.startswith("KRX 공개 규정 전체"):
+                    sb_scope = "all"
                     sb_hist_mode = "latest"
                 else:
                     sb_scope = "market"

@@ -15,6 +15,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from modules.krx_client import (
     CatalogRegulation,
+    KRXAccessDeniedError,
     KRXRuleClient,
     classify_sort_category,
     normalize_krx_title,
@@ -288,6 +289,44 @@ class TestKRXDirectParser(unittest.TestCase):
         # 부분 키워드만 전달 시 매칭되는 전체 반환
         partial = KRXRuleClient.filter_catalog(cat, reg_names=["업무규정"])
         self.assertEqual(len(partial), 2)
+
+    def test_init_session_403_akamai_raises_immediately_without_retry(self):
+        class _FakeResponse:
+            status_code = 403
+            url = "https://rule.krx.co.kr/out/index.do"
+            text = (
+                "<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD><BODY>"
+                "Reference&#32;&#35;18&#46;9d51c317&#46;1797494743&#46;16b730f6"
+                "<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46;net&#47;18&#46;9d51c317</P>"
+                "</BODY></HTML>"
+            )
+
+            def raise_for_status(self):
+                raise AssertionError("raise_for_status should not be reached on 403")
+
+        class _FakeSession:
+            def __init__(self):
+                self.headers = {}
+                self.get_calls = 0
+
+            def get(self, url, timeout=None):
+                self.get_calls += 1
+                return _FakeResponse()
+
+            def post(self, *args, **kwargs):
+                raise AssertionError("post should not be reached when init_session is blocked")
+
+        fake_session = _FakeSession()
+        client = KRXRuleClient(delay_sec=0.0, max_retries=3, session=fake_session)
+        with self.assertRaises(KRXAccessDeniedError) as ctx:
+            client.fetch_catalog(public_only=True)
+
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertEqual(fake_session.get_calls, 1)
+        msg = str(ctx.exception)
+        self.assertIn("Akamai Access Denied", msg)
+        self.assertIn("Reference #18.9d51c317.1797494743.16b730f6", msg)
+        self.assertIn("./sync.sh", msg)
 
 
 if __name__ == "__main__":

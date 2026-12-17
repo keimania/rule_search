@@ -30,7 +30,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from modules.krx_client import KRXRuleClient
+from modules.krx_client import KRXAccessDeniedError, KRXRuleClient
 from modules.krx_sync import sync_krx_regulations
 from scripts.sync_regulations import DB_FILE, get_db_url, test_supabase_connection
 
@@ -141,7 +141,11 @@ def main() -> int:
 
     if args.list:
         print("🌐 rule.krx.co.kr 규정 카탈로그 조회 중...")
-        catalog = client.fetch_catalog(public_only=not args.all_internal)
+        try:
+            catalog = client.fetch_catalog(public_only=not args.all_internal)
+        except KRXAccessDeniedError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            return 1
         filtered = client.filter_catalog(catalog, scope=args.scope, reg_names=args.regs)
         est_revs = sum(c.latest_revcha + 1 for c in filtered)
         print(f"총 카탈로그 {len(catalog)}건 중 조건 일치 {len(filtered)}건 (예상 누적 연혁 ~{est_revs:,}건)\n")
@@ -189,24 +193,28 @@ def main() -> int:
         elif ev.get("phase") == "sync_revision":
             print(f"  ↳ {ev['message']}")
 
-    summary = sync_krx_regulations(
-        sqlite_path=sqlite_path,
-        pg_url=active_pg_url,
-        scope=args.scope,
-        reg_names=args.regs,
-        public_only=not args.all_internal,
-        history_mode=args.history,
-        since_date=args.since,
-        max_revisions=args.max_revisions,
-        include_future=args.include_future,
-        upgrade_existing=args.upgrade_existing,
-        force=args.force,
-        store_links=not args.no_links,
-        supabase_max_mb=args.supabase_max_mb,
-        delay_sec=args.delay,
-        client=client,
-        progress_cb=_on_progress,
-    )
+    try:
+        summary = sync_krx_regulations(
+            sqlite_path=sqlite_path,
+            pg_url=active_pg_url,
+            scope=args.scope,
+            reg_names=args.regs,
+            public_only=not args.all_internal,
+            history_mode=args.history,
+            since_date=args.since,
+            max_revisions=args.max_revisions,
+            include_future=args.include_future,
+            upgrade_existing=args.upgrade_existing,
+            force=args.force,
+            store_links=not args.no_links,
+            supabase_max_mb=args.supabase_max_mb,
+            delay_sec=args.delay,
+            client=client,
+            progress_cb=_on_progress,
+        )
+    except KRXAccessDeniedError as exc:
+        print(f"\n❌ {exc}", file=sys.stderr)
+        return 1
 
     print("\n" + "=" * 72)
     print(f"✅ rule.krx.co.kr 동기화 완료 ({summary['elapsed_sec']}초)")

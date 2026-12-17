@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """KRX 법규서비스(rule.krx.co.kr) 직접 수집·파싱·동기화 패키지."""
 
-from modules.krx_client import KRXRuleClient, CORE_MARKET_REGULATIONS, normalize_krx_title
+from modules.krx_client import KRXAccessDeniedError, KRXRuleClient, CORE_MARKET_REGULATIONS, normalize_krx_title
 from modules.krx_html_parser import parse_krx_regulation_html, ParsedRegulation
 from modules.krx_sync import (
     ensure_krx_metadata_tables,
@@ -36,6 +36,7 @@ from modules.formal_engine import (
 )
 
 __all__ = [
+    "KRXAccessDeniedError",
     "KRXRuleClient",
     "CORE_MARKET_REGULATIONS",
     "normalize_krx_title",

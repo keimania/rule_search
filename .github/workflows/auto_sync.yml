@@ -1,40 +1,17 @@
-name: Auto Sync Regulations (KRX Web Direct & HWP -> DB)
+name: Sync Regulations (HWP -> DB)
 
+# 참고: rule.krx.co.kr은 Akamai에서 해외 IP(비한국) 접속을 차단(403)하므로
+# 해외 Azure 리전에서 실행되는 표준 GitHub 호스트 러너(ubuntu-latest)의 정기 schedule 및
+# KRX 웹 직접 크롤링은 제거했습니다.
+# KRX 법무포털 업데이트는 한국 IP 로컬 환경에서 ./sync.sh (또는 scripts/crawl_krx.py)로
+# 수동 실행하세요. 이 워크플로는 규정/*.hwp 파일 반영 및 수동 실행(workflow_dispatch)만 담당합니다.
 on:
   push:
     branches:
       - main
     paths:
       - '규정/**.hwp'
-  schedule:
-    # 매일 한국시간 오전 7시(UTC 22:00) rule.krx.co.kr 신규 개정 자동 감지
-    - cron: '0 22 * * *'
   workflow_dispatch:
-    inputs:
-      sync_source:
-        description: '동기화 소스 (krx_latest | krx_full_history | hwp_only | both)'
-        required: false
-        default: 'krx_latest'
-        type: choice
-        options:
-          - krx_latest
-          - krx_full_history
-          - hwp_only
-          - both
-      krx_scope:
-        description: 'KRX 수집 범위 (all: 공개 전체 94개 | market: 공개 업무규정 | core: 핵심 24개)'
-        required: false
-        default: 'all'
-        type: choice
-        options:
-          - all
-          - market
-          - core
-      reg_filter:
-        description: '특정 규정명만 수집할 경우 입력 (비워두면 krx_scope 전체)'
-        required: false
-        default: ''
-        type: string
 
 permissions:
   contents: write
@@ -62,30 +39,10 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run HWP sync pipeline
-        if: github.event_name == 'push' || inputs.sync_source == 'hwp_only' || inputs.sync_source == 'both'
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
         run: |
           python scripts/sync_regulations.py
-
-      - name: Run KRX direct web parser sync
-        if: github.event_name == 'schedule' || inputs.sync_source == 'krx_latest' || inputs.sync_source == 'krx_full_history' || inputs.sync_source == 'both'
-        env:
-          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-          SYNC_SOURCE: ${{ inputs.sync_source }}
-          KRX_SCOPE: ${{ inputs.krx_scope }}
-          REG_FILTER: ${{ inputs.reg_filter }}
-        run: |
-          HISTORY_MODE="latest"
-          if [ "$SYNC_SOURCE" = "krx_full_history" ]; then
-            HISTORY_MODE="all"
-          fi
-          SCOPE="${KRX_SCOPE:-all}"
-          ARGS=(--scope "$SCOPE" --history "$HISTORY_MODE")
-          if [ -n "$REG_FILTER" ]; then
-            ARGS+=(--reg "$REG_FILTER")
-          fi
-          python scripts/crawl_krx.py "${ARGS[@]}"
 
       - name: Commit and push generated files (with GitHub 90MB safety guard)
         run: |
@@ -94,7 +51,7 @@ jobs:
           git add 규정/*.txt 규정/*.csv 2>/dev/null || true
 
           # GitHub 단일 파일 100MB 제한 보호: 90MB 미만일 때만 SQLite 백업 DB 커밋
-          DB_BYTES=$(stat -c%s regulation_master.db 2>/dev/null || echo 0)
+          DB_BYTES=$(python -c "import os; print(os.path.getsize('regulation_master.db') if os.path.exists('regulation_master.db') else 0)")
           if [ "$DB_BYTES" -lt 94371840 ]; then
             git add regulation_master.db
           else
@@ -104,6 +61,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "No generated files changed. Nothing to commit."
           else
-            git commit -m "🤖 [Auto Sync] Sync KRX regulations & DB updates [skip ci]"
+            git commit -m "🤖 [Auto Sync] Sync HWP regulations & DB updates [skip ci]"
             git push
           fi

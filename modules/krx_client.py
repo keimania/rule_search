@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import html as html_lib
 import re
 import time
 import unicodedata
@@ -183,6 +184,25 @@ class RevisionEntry:
         return asdict(self)
 
 
+class KRXAccessDeniedError(RuntimeError):
+    """rule.krx.co.kr이 403 Forbidden(해외 IP 차단·Akamai WAF 등)으로 요청을 거부한 경우."""
+
+
+def _build_access_denied_message(resp: requests.Response) -> str:
+    body = html_lib.unescape(getattr(resp, "text", "") or "")
+    is_akamai = ("Access Denied" in body and "edgesuite.net" in body) or ("Reference #" in body)
+    ref_match = re.search(r"Reference\s*#\s*([0-9a-fA-F.]+)", body)
+    detail = "Akamai Access Denied" if is_akamai else f"HTTP {resp.status_code} Forbidden"
+    if ref_match:
+        detail += f" (Reference #{ref_match.group(1)})"
+    target_url = getattr(resp, "url", None) or INDEX_URL
+    return (
+        f"rule.krx.co.kr 접근 거부 ({detail}, URL: {target_url}). "
+        "KRX 법무포털은 해외 IP(GitHub Actions, Streamlit Cloud 등)의 접속을 차단합니다. "
+        "한국 IP 환경의 로컬 PC에서 `./sync.sh` (또는 `python3 scripts/crawl_krx.py --scope all --history latest`)로 수동 동기화하세요."
+    )
+
+
 class KRXRuleClient:
     """rule.krx.co.kr 공식 웹 포털의 규정 목록·연혁·본문 HTML을 안정적으로 조회하는 클라이언트."""
 
@@ -216,6 +236,8 @@ class KRXRuleClient:
 
         self._throttle()
         resp = self.session.get(INDEX_URL, timeout=self.timeout)
+        if resp.status_code == 403:
+            raise KRXAccessDeniedError(_build_access_denied_message(resp))
         resp.raise_for_status()
         m = re.search(r'name="_csrf"\s+content="([^"]+)"', resp.text)
         if not m:
@@ -274,6 +296,9 @@ class KRXRuleClient:
                     # JSON 파싱 가능 여부 사전 검증
                     resp.json()
                 return resp
+            except KRXAccessDeniedError:
+                self._csrf = None
+                raise
             except Exception as exc:
                 last_err = exc
                 self._csrf = None
