@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import time
 from dataclasses import dataclass, asdict
@@ -977,21 +978,56 @@ def get_lean4_version() -> Optional[str]:
         return None
 
 
+def _try_load_matching_manifest(lean_files: Sequence[Path], lean_bin: Optional[str]) -> Optional[Dict[str, Any]]:
+    """formal/proof_manifest.json의 각 모듈 SHA-256이 현재 .lean 파일과 완전 일치하면 캐시 반환."""
+    if not lean_files or not PROOF_MANIFEST_PATH.exists():
+        return None
+    try:
+        cached = json.loads(PROOF_MANIFEST_PATH.read_text(encoding="utf-8"))
+        if not cached.get("all_verified"):
+            return None
+        cached_mods = {m.get("path"): m for m in cached.get("modules") or [] if m.get("verified")}
+        if len(cached_mods) != len(lean_files):
+            return None
+        for lf in lean_files:
+            rel = str(lf.relative_to(PROJECT_ROOT))
+            mod = cached_mods.get(rel)
+            if not mod:
+                return None
+            sha = hashlib.sha256(lf.read_bytes()).hexdigest()
+            if mod.get("sha256") != sha:
+                return None
+        cached["live_kernel_available"] = bool(lean_bin)
+        return cached
+    except Exception:
+        return None
+
+
 def verify_lean4_files(
     lean_files: Optional[Sequence[Path]] = None,
     save_manifest: bool = False,
+    use_manifest_cache: bool = False,
 ) -> Dict[str, Any]:
     """
     formal/KRXRules/*.lean 파일들을 실제 Lean 4 커널(`lean`)로 컴파일 검증하고
     `sorry` 0건 여부·정리 목록·SHA-256 해시를 포함한 증명서(Certificate) 반환.
-    로컬에 `lean`이 없는 클라우드 환경에서는 사전 생성된 `formal/proof_manifest.json`을 로드.
+    - use_manifest_cache=True(기본 False): 모든 .lean 파일의 SHA-256이 `formal/proof_manifest.json`과
+      일치하면 `lean` 재실행을 생략하고 증명서를 즉시 반환.
+    - 로컬에 `lean`이 없는 클라우드 환경에서는 사전 생성된 `formal/proof_manifest.json`을 로드.
     """
+    is_default_set = lean_files is None
     if lean_files is None:
         rules_dir = FORMAL_DIR / "KRXRules"
         lean_files = sorted(rules_dir.glob("*.lean")) if rules_dir.is_dir() else []
+    else:
+        lean_files = list(lean_files)
 
     lean_bin = shutil.which("lean")
-    lean_ver = get_lean4_version()
+
+    if use_manifest_cache and not save_manifest and is_default_set:
+        cached = _try_load_matching_manifest(lean_files, lean_bin)
+        if cached is not None:
+            return cached
 
     if not lean_bin:
         if PROOF_MANIFEST_PATH.exists():
@@ -1005,8 +1041,7 @@ def verify_lean4_files(
             "modules": [],
         }
 
-    modules_res: List[Dict[str, Any]] = []
-    for lf in lean_files:
+    def _verify_one(lf: Path) -> Dict[str, Any]:
         src = lf.read_text(encoding="utf-8")
         sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
         # 주석 제거 후 실제 코드 내 `sorry` / `axiom` 사용 여부 엄격 감사
@@ -1027,7 +1062,7 @@ def verify_lean4_files(
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
         verified = (proc.returncode == 0) and (sorry_cnt == 0) and (axiom_cnt == 0)
 
-        modules_res.append({
+        return {
             "module": lf.stem,
             "path": str(lf.relative_to(PROJECT_ROOT)),
             "sha256": sha,
@@ -1039,7 +1074,17 @@ def verify_lean4_files(
             "verified": verified,
             "elapsed_ms": elapsed_ms,
             "stderr": (proc.stderr or "").strip()[:400],
-        })
+        }
+
+    if len(lean_files) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(lean_files) + 1)) as pool:
+            ver_fut = pool.submit(get_lean4_version)
+            mod_futs = [pool.submit(_verify_one, lf) for lf in lean_files]
+            lean_ver = ver_fut.result()
+            modules_res = [f.result() for f in mod_futs]
+    else:
+        lean_ver = get_lean4_version()
+        modules_res = [_verify_one(lf) for lf in lean_files]
 
     result = {
         "live_kernel_available": True,
@@ -1058,7 +1103,10 @@ def verify_lean4_files(
     return result
 
 
-def run_phase3_formal_suite(conn: Optional[Any] = None) -> Dict[str, Any]:
+def run_phase3_formal_suite(
+    conn: Optional[Any] = None,
+    use_manifest_cache: bool = False,
+) -> Dict[str, Any]:
     """3대 핵심 KRX 규칙의 Z3/SMT 검증 + DB 원문 출처 해시 + Lean 4 커널 증명 통합 실행."""
     # 1) DB에서 실시간 호가가격단위 구간표 추출 (실패 시 표준 폴백)
     provenance: Dict[str, Any] = {}
@@ -1072,12 +1120,35 @@ def run_phase3_formal_suite(conn: Optional[Any] = None) -> Dict[str, Any]:
     ]
 
     if conn is not None:
-        b_k26, p_k26 = load_tick_brackets_from_db(conn, "유가증권시장 업무규정 시행세칙", "latest", "equity")
+        # 'latest' 개정일을 규정별 1회 일괄 조회하여 중복 DB 왕복 제거
+        latest_regs = (
+            "유가증권시장 업무규정",
+            "유가증권시장 업무규정 시행세칙",
+            "코스닥시장 업무규정 시행세칙",
+            "유가증권시장 상장규정",
+        )
+        is_pg = "sqlite3" not in (type(conn).__module__ or "")
+        ph = "%s" if is_pg else "?"
+        placeholders = ", ".join([ph] * len(latest_regs))
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT regulation_name, MAX(reg_date) FROM regulation_history "
+            f"WHERE regulation_name IN ({placeholders}) GROUP BY regulation_name",
+            latest_regs,
+        )
+        latest_map = {str(r[0]): str(r[1]) for r in cur.fetchall() if r[0] and r[1]}
+
+        kospi_sechik_latest = latest_map.get("유가증권시장 업무규정 시행세칙", "latest")
+        kosdaq_sechik_latest = latest_map.get("코스닥시장 업무규정 시행세칙", "latest")
+        kospi_rule_latest = latest_map.get("유가증권시장 업무규정", "latest")
+        kospi_list_latest = latest_map.get("유가증권시장 상장규정", "latest")
+
+        b_k26, p_k26 = load_tick_brackets_from_db(conn, "유가증권시장 업무규정 시행세칙", kospi_sechik_latest, "equity")
         if b_k26:
             kospi_2026 = b_k26
         provenance["kospi_tick_2026"] = p_k26
 
-        b_q26, p_q26 = load_tick_brackets_from_db(conn, "코스닥시장 업무규정 시행세칙", "latest", "equity")
+        b_q26, p_q26 = load_tick_brackets_from_db(conn, "코스닥시장 업무규정 시행세칙", kosdaq_sechik_latest, "equity")
         if b_q26:
             kosdaq_2026 = b_q26
         provenance["kosdaq_tick_2026"] = p_q26
@@ -1090,18 +1161,18 @@ def run_phase3_formal_suite(conn: Optional[Any] = None) -> Dict[str, Any]:
         b_e23, _ = load_tick_brackets_from_db(conn, "유가증권시장 업무규정 시행세칙", "20230125", "etf_etn")
         if b_e23:
             etf_2023 = b_e23
-        b_e26, _ = load_tick_brackets_from_db(conn, "유가증권시장 업무규정 시행세칙", "latest", "etf_etn")
+        b_e26, _ = load_tick_brackets_from_db(conn, "유가증권시장 업무규정 시행세칙", kospi_sechik_latest, "etf_etn")
         if b_e26:
             etf_2026 = b_e26
 
         provenance["circuit_breaker_2026"] = compute_clauses_provenance(
-            conn, "유가증권시장 업무규정", "latest", ["제25조"]
+            conn, "유가증권시장 업무규정", kospi_rule_latest, ["제25조"]
         )
         provenance["circuit_breaker_sechik_2026"] = compute_clauses_provenance(
-            conn, "유가증권시장 업무규정 시행세칙", "latest", ["제39조"]
+            conn, "유가증권시장 업무규정 시행세칙", kospi_sechik_latest, ["제39조"]
         )
         provenance["voluntary_delisting_2026"] = compute_clauses_provenance(
-            conn, "유가증권시장 상장규정", "latest", ["제7조"]
+            conn, "유가증권시장 상장규정", kospi_list_latest, ["제7조"]
         )
 
     tick_kospi_ver = verify_tick_brackets_z3(kospi_2026)
@@ -1113,7 +1184,7 @@ def run_phase3_formal_suite(conn: Optional[Any] = None) -> Dict[str, Any]:
 
     cb_ver = verify_circuit_breaker_z3()
     delist_ver = verify_voluntary_delisting_z3()
-    lean_ver = verify_lean4_files(save_manifest=False)
+    lean_ver = verify_lean4_files(save_manifest=False, use_manifest_cache=use_manifest_cache)
 
     return {
         "provenance": provenance,

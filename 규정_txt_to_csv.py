@@ -42,11 +42,15 @@ _HWP_GARBLED_CHAR_MAP = str.maketrans({
 })
 
 
+_HWP_GARBLED_RE = re.compile("[" + "".join(re.escape(chr(_k)) for _k in _HWP_GARBLED_CHAR_MAP) + "]")
+
+
 def repair_hwp_garbled_text(text: str) -> str:
     """pyhwp HNC 코드표 매핑 오류로 깨진 원문자(⑯~㉙) 및 수식 괄호·기호를 표준 유니코드로 복원"""
     if not text:
         return ""
-    return str(text).translate(_HWP_GARBLED_CHAR_MAP)
+    s = text if type(text) is str else str(text)
+    return s.translate(_HWP_GARBLED_CHAR_MAP) if _HWP_GARBLED_RE.search(s) else s
 
 
 def read_source_text(filename: str) -> str:

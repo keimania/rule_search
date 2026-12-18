@@ -16,6 +16,7 @@ from pathlib import Path
 import unicodedata
 import urllib.parse
 import warnings
+import zipfile
 warnings.filterwarnings('ignore', message='.*pandas only supports SQLAlchemy connectable.*')
 
 # pyhwp 라이브러리 내부 모듈 임포트 시도
@@ -130,11 +131,14 @@ _HWP_GARBLED_CHAR_MAP = str.maketrans({
     "\u0cbb": "㉙",
 })
 
+_HWP_GARBLED_RE = re.compile("[" + "".join(re.escape(chr(_k)) for _k in _HWP_GARBLED_CHAR_MAP) + "]")
+
 def repair_hwp_garbled_text(text: str) -> str:
     """pyhwp HNC 코드표 매핑 오류로 깨진 원문자(⑯~㉙) 및 수식 괄호·기호를 표준 유니코드로 복원"""
     if not text:
         return ""
-    return str(text).translate(_HWP_GARBLED_CHAR_MAP)
+    s = text if type(text) is str else str(text)
+    return s.translate(_HWP_GARBLED_CHAR_MAP) if _HWP_GARBLED_RE.search(s) else s
 
 # ----------------------------------------------------------------------
 # TXT 파싱용 정규표현식 상수 (1~50항 전 구간 지원)
@@ -425,6 +429,51 @@ def parse_search_query(query_str: str):
 _ILLEGAL_XML_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 _EXCEL_MAX_CELL_CHARS = 32767
 _EXCEL_MAX_DATA_ROWS = 1048575
+_EXCEL_CLEAN_MAP = dict(_HWP_GARBLED_CHAR_MAP)
+for _cp in list(range(0x00, 0x09)) + [0x0b, 0x0c] + list(range(0x0e, 0x20)):
+    _EXCEL_CLEAN_MAP[_cp] = None
+_EXCEL_CLEAN_RE = re.compile("[" + "".join(re.escape(chr(_k)) for _k in _EXCEL_CLEAN_MAP) + "]")
+
+_OOXML_TEXT_MAP = {
+    _k: (
+        _v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if isinstance(_v, str)
+        else None
+    )
+    for _k, _v in _EXCEL_CLEAN_MAP.items()
+}
+_OOXML_TEXT_MAP.update({ord("&"): "&amp;", ord("<"): "&lt;", ord(">"): "&gt;", ord("\r"): None})
+_OOXML_NEEDS_ESC_RE = re.compile("[" + "".join(re.escape(chr(_k)) for _k in _OOXML_TEXT_MAP) + "]")
+_EXCEL_EPOCH = datetime.datetime(1899, 12, 30)
+_EXCEL_DATE_EPOCH = datetime.date(1899, 12, 30)
+_EXCEL_LEAP_BUG_DATE = datetime.date(1900, 3, 1)
+_OOXML_RELS_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+    '</Relationships>'
+).encode("utf-8")
+_OOXML_STYLES_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    '<numFmts count="3">'
+    '<numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/>'
+    '<numFmt numFmtId="165" formatCode="yyyy-mm-dd"/>'
+    '<numFmt numFmtId="166" formatCode="hh:mm:ss"/>'
+    '</numFmts>'
+    '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+    '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    '<cellXfs count="4">'
+    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+    '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+    '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+    '<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+    '</cellXfs>'
+    '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+    '</styleSheet>'
+).encode("utf-8")
 try:
     from zoneinfo import ZoneInfo as _ZoneInfo
     _KST = _ZoneInfo("Asia/Seoul")
@@ -432,11 +481,61 @@ except Exception:
     _KST = datetime.timezone(datetime.timedelta(hours=9))
 
 
+def _excel_col_letter(idx: int) -> str:
+    """0-based 컬럼 인덱스를 엑셀 열 문자(A, B, ..., Z, AA, ...)로 변환."""
+    chars = []
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(65 + rem))
+    return "".join(reversed(chars))
+
+
 def _clean_excel_text(text: str) -> str:
-    cleaned = _ILLEGAL_XML_RE.sub("", text.translate(_HWP_GARBLED_CHAR_MAP))
+    cleaned = text.translate(_EXCEL_CLEAN_MAP) if _EXCEL_CLEAN_RE.search(text) else text
     if len(cleaned) > _EXCEL_MAX_CELL_CHARS:
         return cleaned[:_EXCEL_MAX_CELL_CHARS]
     return cleaned
+
+
+def _format_ooxml_str_cell(ref: str, text: str) -> str:
+    s = _clean_excel_text(text) if len(text) > _EXCEL_MAX_CELL_CHARS else text
+    esc = s.translate(_OOXML_TEXT_MAP) if _OOXML_NEEDS_ESC_RE.search(s) else s
+    if esc and (esc[0].isspace() or esc[-1].isspace() or "\n" in esc or "\t" in esc):
+        return f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
+    return f'<c r="{ref}" t="inlineStr"><is><t>{esc}</t></is></c>'
+
+
+def _format_ooxml_cell(ref: str, val) -> str:
+    """비문자열/특수 셀 값을 OOXML <c> XML 조각으로 변환 (빈 셀은 빈 문자열 반환)."""
+    if val is None or val is pd.NaT or val is pd.NA:
+        return ""
+    if isinstance(val, bool):
+        return f'<c r="{ref}" t="b"><v>{"1" if val else "0"}</v></c>'
+    if isinstance(val, int):
+        return f'<c r="{ref}"><v>{val}</v></c>'
+    if isinstance(val, float):
+        return f'<c r="{ref}"><v>{val!r}</v></c>' if math.isfinite(val) else ""
+    if isinstance(val, datetime.datetime):
+        dt = val.astimezone(_KST).replace(tzinfo=None) if val.tzinfo is not None else val
+        delta = dt - _EXCEL_EPOCH
+        serial = delta.days + (delta.seconds + delta.microseconds / 1_000_000.0) / 86400.0
+        if dt.date() < _EXCEL_LEAP_BUG_DATE:
+            serial -= 1.0
+        return f'<c r="{ref}" s="1"><v>{serial:.12f}</v></c>'
+    if isinstance(val, datetime.date):
+        serial = (val - _EXCEL_DATE_EPOCH).days - (1 if val < _EXCEL_LEAP_BUG_DATE else 0)
+        return f'<c r="{ref}" s="2"><v>{serial}</v></c>'
+    if isinstance(val, datetime.time):
+        frac = (val.hour * 3600 + val.minute * 60 + val.second + val.microsecond / 1_000_000.0) / 86400.0
+        return f'<c r="{ref}" s="3"><v>{frac:.12f}</v></c>'
+    if isinstance(val, decimal.Decimal):
+        return f'<c r="{ref}"><v>{val}</v></c>' if val.is_finite() else ""
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return _format_ooxml_str_cell(ref, bytes(val).decode("utf-8", errors="replace"))
+    if isinstance(val, (dict, list, tuple, set)):
+        return _format_ooxml_str_cell(ref, json.dumps(val, ensure_ascii=False, default=str))
+    return _format_ooxml_str_cell(ref, str(val))
 
 
 def _sanitize_excel_cell(val):
@@ -1923,114 +2022,149 @@ def clean_legacy_regulation_names(conn=None):
 
 def init_db():
     conn = get_connection()
-    cursor = conn.cursor()
-    
-    if is_postgres():
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS regulation_history (
-                id BIGSERIAL PRIMARY KEY,
-                regulation_name TEXT NOT NULL,
-                reg_date VARCHAR(8) NOT NULL,
-                unique_key TEXT NOT NULL,
-                ref_no TEXT,
-                article_title TEXT,
-                content TEXT,
-                created_at TIMESTAMPTZ DEFAULT NOW(),
-                CONSTRAINT uq_reg_date_key UNIQUE(regulation_name, reg_date, unique_key)
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS regulation_uploads (
-                id BIGSERIAL PRIMARY KEY,
-                filename TEXT NOT NULL,
-                regulation_name TEXT NOT NULL,
-                reg_date VARCHAR(8) NOT NULL,
-                clause_count INTEGER DEFAULT 0,
-                file_size INTEGER DEFAULT 0,
-                uploaded_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        ''')
-        cursor.execute("ALTER TABLE regulation_history ENABLE ROW LEVEL SECURITY;")
-        cursor.execute("ALTER TABLE regulation_uploads ENABLE ROW LEVEL SECURITY;")
-    else:
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS regulation_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                regulation_name TEXT,
-                reg_date TEXT,
-                unique_key TEXT,
-                ref_no TEXT,
-                article_title TEXT,
-                content TEXT,
-                UNIQUE(regulation_name, reg_date, unique_key)
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS regulation_uploads (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                filename TEXT,
-                regulation_name TEXT,
-                reg_date TEXT,
-                clause_count INTEGER DEFAULT 0,
-                file_size INTEGER DEFAULT 0,
-                uploaded_at TEXT DEFAULT (datetime('now', 'localtime'))
-            )
-        ''')
-    
-    indexes = [
-        "CREATE INDEX IF NOT EXISTS idx_reg_name ON regulation_history(regulation_name);",
-        "CREATE INDEX IF NOT EXISTS idx_reg_date ON regulation_history(reg_date);",
-        "CREATE INDEX IF NOT EXISTS idx_ref_no ON regulation_history(ref_no);",
-        "CREATE INDEX IF NOT EXISTS idx_name_date ON regulation_history(regulation_name, reg_date);",
-        "CREATE INDEX IF NOT EXISTS idx_uploads_name ON regulation_uploads(regulation_name);"
-    ]
-    if is_postgres():
+    conn_is_pg = not isinstance(conn, sqlite3.Connection)
+    try:
+        cursor = conn.cursor()
+        required_tables = {"regulation_history", "regulation_uploads"}
+        if HAS_KRX_CRAWLER:
+            required_tables.update({
+                "krx_regulation_catalog",
+                "krx_revision_metadata",
+                "krx_regulation_tables",
+                "krx_official_links",
+            })
+
+        schema_ready = False
         try:
-            cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
-            indexes.extend([
-                "CREATE INDEX IF NOT EXISTS idx_reg_content_trgm ON regulation_history USING gin (content gin_trgm_ops);",
-                "CREATE INDEX IF NOT EXISTS idx_reg_title_trgm ON regulation_history USING gin (article_title gin_trgm_ops);",
-                "CREATE INDEX IF NOT EXISTS idx_reg_ref_no_trgm ON regulation_history USING gin (ref_no gin_trgm_ops);"
-            ])
+            if conn_is_pg:
+                cursor.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema='public' AND table_type='BASE TABLE' "
+                    "UNION ALL "
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname='public' AND indexname='idx_reg_content_trgm';"
+                )
+                present = {r[0] for r in cursor.fetchall()}
+                schema_ready = required_tables.issubset(present) and "idx_reg_content_trgm" in present
+            else:
+                cursor.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table' OR (type='index' AND name='idx_name_date');"
+                )
+                present = {r[0] for r in cursor.fetchall()}
+                schema_ready = required_tables.issubset(present) and "idx_name_date" in present
         except Exception:
-            pass
-    for idx_sql in indexes: cursor.execute(idx_sql)
-    clean_legacy_regulation_names(conn)
-    if HAS_KRX_CRAWLER:
-        try:
-            ensure_krx_metadata_tables(conn, is_postgres())
-        except Exception:
-            pass
-    conn.commit()
-    conn.close()
+            if conn_is_pg:
+                conn.rollback()
+            schema_ready = False
+
+        if not schema_ready:
+            if conn_is_pg:
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS regulation_history (
+                        id BIGSERIAL PRIMARY KEY,
+                        regulation_name TEXT NOT NULL,
+                        reg_date VARCHAR(8) NOT NULL,
+                        unique_key TEXT NOT NULL,
+                        ref_no TEXT,
+                        article_title TEXT,
+                        content TEXT,
+                        created_at TIMESTAMPTZ DEFAULT NOW(),
+                        CONSTRAINT uq_reg_date_key UNIQUE(regulation_name, reg_date, unique_key)
+                    )
+                ''')
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS regulation_uploads (
+                        id BIGSERIAL PRIMARY KEY,
+                        filename TEXT NOT NULL,
+                        regulation_name TEXT NOT NULL,
+                        reg_date VARCHAR(8) NOT NULL,
+                        clause_count INTEGER DEFAULT 0,
+                        file_size INTEGER DEFAULT 0,
+                        uploaded_at TIMESTAMPTZ DEFAULT NOW()
+                    )
+                ''')
+                cursor.execute("ALTER TABLE regulation_history ENABLE ROW LEVEL SECURITY;")
+                cursor.execute("ALTER TABLE regulation_uploads ENABLE ROW LEVEL SECURITY;")
+            else:
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS regulation_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        regulation_name TEXT,
+                        reg_date TEXT,
+                        unique_key TEXT,
+                        ref_no TEXT,
+                        article_title TEXT,
+                        content TEXT,
+                        UNIQUE(regulation_name, reg_date, unique_key)
+                    )
+                ''')
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS regulation_uploads (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        filename TEXT,
+                        regulation_name TEXT,
+                        reg_date TEXT,
+                        clause_count INTEGER DEFAULT 0,
+                        file_size INTEGER DEFAULT 0,
+                        uploaded_at TEXT DEFAULT (datetime('now', 'localtime'))
+                    )
+                ''')
+
+            indexes = [
+                "CREATE INDEX IF NOT EXISTS idx_reg_name ON regulation_history(regulation_name);",
+                "CREATE INDEX IF NOT EXISTS idx_reg_date ON regulation_history(reg_date);",
+                "CREATE INDEX IF NOT EXISTS idx_ref_no ON regulation_history(ref_no);",
+                "CREATE INDEX IF NOT EXISTS idx_name_date ON regulation_history(regulation_name, reg_date);",
+                "CREATE INDEX IF NOT EXISTS idx_uploads_name ON regulation_uploads(regulation_name);"
+            ]
+            if conn_is_pg:
+                try:
+                    cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+                    indexes.extend([
+                        "CREATE INDEX IF NOT EXISTS idx_reg_content_trgm ON regulation_history USING gin (content gin_trgm_ops);",
+                        "CREATE INDEX IF NOT EXISTS idx_reg_title_trgm ON regulation_history USING gin (article_title gin_trgm_ops);",
+                        "CREATE INDEX IF NOT EXISTS idx_reg_ref_no_trgm ON regulation_history USING gin (ref_no gin_trgm_ops);"
+                    ])
+                except Exception:
+                    conn.rollback()
+            for idx_sql in indexes:
+                cursor.execute(idx_sql)
+            if HAS_KRX_CRAWLER:
+                try:
+                    ensure_krx_metadata_tables(conn, conn_is_pg)
+                except Exception:
+                    pass
+            conn.commit()
+
+        clean_legacy_regulation_names(conn)
+    finally:
+        conn.close()
 
 @st.cache_data(ttl=600)
 def get_db_stats():
-    """실시간 DB 통계 조회 (총 규정 수, 총 레코드 수) - 캐시 적용"""
-    conn = get_connection()
+    """실시간 DB 통계 조회 (총 규정 수, 총 레코드 수) - get_menu1_summary 캐시 재사용"""
     try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(DISTINCT regulation_name), COUNT(*) FROM regulation_history")
-        row = cursor.fetchone()
-        if row:
-            return {"reg_count": row[0] or 0, "row_count": row[1] or 0}
+        df = get_menu1_summary()
+        if df is not None and not df.empty:
+            return {
+                "reg_count": int(len(df)),
+                "row_count": int(df["총 조항(레코드) 수"].sum()),
+            }
         return {"reg_count": 0, "row_count": 0}
     except Exception:
         return {"reg_count": 0, "row_count": 0}
-    finally:
-        conn.close()
 
 @st.cache_data(ttl=600)
 def get_regulation_names():
-    """DB 실데이터 기준 고유 규정명 목록 조회 - 캐시 적용"""
-    conn = get_connection()
+    """DB 실데이터 기준 고유 규정명 목록 조회 - get_menu1_summary 캐시 재사용"""
     try:
-        df = pd.read_sql("SELECT DISTINCT regulation_name FROM regulation_history ORDER BY regulation_name", conn)
-        return df['regulation_name'].tolist()
+        df = get_menu1_summary()
+        if df is not None and not df.empty:
+            return df["규정명"].tolist()
+        return []
     except Exception:
         return []
-    finally:
-        conn.close()
 
 @st.cache_data(ttl=600)
 def get_regulation_dates(reg_name):
@@ -2318,12 +2452,9 @@ def load_files():
     return count, skipped
 
 def export_db_to_excel(raise_on_error: bool = False):
-    """전체 DB를 엑셀(.xlsx)로 스트리밍 백업 (write_only 모드로 메모리 절감, id 없는 테이블·TIMESTAMPTZ·제어문자 안전 처리)."""
-    import openpyxl
-
+    """전체 DB를 고속 스트리밍 OOXML(.xlsx)로 백업 (저메모리·고속, id 없는 테이블·TIMESTAMPTZ·제어문자 안전 처리)."""
     conn = get_connection()
     conn_is_pg = not isinstance(conn, sqlite3.Connection)
-    wb = None
     try:
         cursor = conn.cursor()
         if conn_is_pg:
@@ -2338,57 +2469,173 @@ def export_db_to_excel(raise_on_error: bool = False):
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
                 "ORDER BY name;"
             )
-        tables = [row[0] for row in cursor.fetchall() if row and row[0]]
-
-        wb = openpyxl.Workbook(write_only=True)
-        used_sheet_names = set()
-        has_sheet = False
-
-        for t_name in tables:
-            if t_name.startswith("sqlite_"):
-                continue
-            t_quoted = t_name.replace('"', '""')
-
-            # id 컬럼이 없는 테이블(krx_regulation_catalog, krx_revision_metadata 등)에서도 안전하게 정렬 키 선택
-            cursor.execute(f'SELECT * FROM "{t_quoted}" LIMIT 0')
-            col_names = [desc[0] for desc in (cursor.description or [])]
-            order_col = next((c for c in ("id", "bookid", "obookid") if c in col_names), None)
-            if order_col:
-                order_quoted = order_col.replace('"', '""')
-                cursor.execute(f'SELECT * FROM "{t_quoted}" ORDER BY "{order_quoted}"')
-            else:
-                cursor.execute(f'SELECT * FROM "{t_quoted}"')
-
-            header_row = [_sanitize_excel_cell(c) for c in col_names]
-            part_idx = 1
-            ws = wb.create_sheet(title=_make_unique_sheet_name(t_name, used_sheet_names))
-            ws.append(header_row)
-            rows_in_sheet = 0
-
-            while True:
-                batch = cursor.fetchmany(5000)
-                if not batch:
-                    break
-                for row in batch:
-                    if rows_in_sheet >= _EXCEL_MAX_DATA_ROWS:
-                        part_idx += 1
-                        ws = wb.create_sheet(
-                            title=_make_unique_sheet_name(t_name, used_sheet_names, suffix=f"_{part_idx}")
-                        )
-                        ws.append(header_row)
-                        rows_in_sheet = 0
-                    ws.append([_sanitize_excel_cell(v) for v in row])
-                    rows_in_sheet += 1
-
-            has_sheet = True
-
-        if not has_sheet:
-            ws = wb.create_sheet(title="empty")
-            ws.append(["안내"])
-            ws.append(["테이블이 없습니다."])
+        tables = [row[0] for row in cursor.fetchall() if row and row[0] and not row[0].startswith("sqlite_")]
 
         output = io.BytesIO()
-        wb.save(output)
+        sheet_names = []
+        used_sheet_names = set()
+        needs_esc = _OOXML_NEEDS_ESC_RE.search
+        esc_map = _OOXML_TEXT_MAP
+        fmt_cell = _format_ooxml_cell
+        fmt_str = _format_ooxml_str_cell
+        ws_open_bytes = (
+            b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        )
+        ws_close_bytes = b"</sheetData></worksheet>"
+
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            def _open_sheet(s_name: str, header_xml: bytes):
+                sheet_names.append(s_name)
+                sf = zf.open(f"xl/worksheets/sheet{len(sheet_names)}.xml", "w", force_zip64=True)
+                sf.write(ws_open_bytes)
+                sf.write(header_xml)
+                return sf
+
+            def _close_sheet(sf):
+                sf.write(ws_close_bytes)
+                sf.close()
+
+            for t_name in tables:
+                t_quoted = t_name.replace('"', '""')
+
+                # id 컬럼이 없는 테이블(krx_regulation_catalog, krx_revision_metadata 등)에서도 안전하게 정렬 키 선택
+                cursor.execute(f'SELECT * FROM "{t_quoted}" LIMIT 0')
+                col_names = [desc[0] for desc in (cursor.description or [])]
+                col_letters = [_excel_col_letter(i) for i in range(len(col_names))]
+                col_range = range(len(col_names))
+
+                order_col = next((c for c in ("id", "bookid", "obookid") if c in col_names), None)
+                if order_col:
+                    order_quoted = order_col.replace('"', '""')
+                    cursor.execute(f'SELECT * FROM "{t_quoted}" ORDER BY "{order_quoted}"')
+                else:
+                    cursor.execute(f'SELECT * FROM "{t_quoted}"')
+
+                header_cells = "".join(
+                    fmt_str(f"{col_letters[i]}1", str(col_names[i] or "")) for i in col_range
+                )
+                header_xml = f'<row r="1">{header_cells}</row>'.encode("utf-8", errors="replace")
+
+                part_idx = 1
+                sf = _open_sheet(_make_unique_sheet_name(t_name, used_sheet_names), header_xml)
+                rows_in_sheet = 0
+                buf = []
+                buf_append = buf.append
+                try:
+                    while True:
+                        batch = cursor.fetchmany(5000)
+                        if not batch:
+                            break
+                        for row in batch:
+                            if rows_in_sheet >= _EXCEL_MAX_DATA_ROWS:
+                                if buf:
+                                    sf.write("".join(buf).encode("utf-8", errors="replace"))
+                                    buf.clear()
+                                _close_sheet(sf)
+                                part_idx += 1
+                                sf = _open_sheet(
+                                    _make_unique_sheet_name(t_name, used_sheet_names, suffix=f"_{part_idx}"),
+                                    header_xml,
+                                )
+                                rows_in_sheet = 0
+
+                            rows_in_sheet += 1
+                            r_str = str(rows_in_sheet + 1)
+                            parts = [f'<row r="{r_str}">']
+                            pa = parts.append
+                            for i in col_range:
+                                v = row[i]
+                                if v is None:
+                                    continue
+                                tv = type(v)
+                                ref = col_letters[i] + r_str
+                                if tv is str:
+                                    if len(v) > _EXCEL_MAX_CELL_CHARS:
+                                        pa(fmt_str(ref, v))
+                                    else:
+                                        esc = v.translate(esc_map) if needs_esc(v) else v
+                                        if esc and (esc[0].isspace() or esc[-1].isspace() or "\n" in esc or "\t" in esc):
+                                            pa(f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>')
+                                        else:
+                                            pa(f'<c r="{ref}" t="inlineStr"><is><t>{esc}</t></is></c>')
+                                elif tv is int:
+                                    pa(f'<c r="{ref}"><v>{v}</v></c>')
+                                else:
+                                    cell_xml = fmt_cell(ref, v)
+                                    if cell_xml:
+                                        pa(cell_xml)
+                            pa("</row>")
+                            buf_append("".join(parts))
+                            if len(buf) >= 2000:
+                                sf.write("".join(buf).encode("utf-8", errors="replace"))
+                                buf.clear()
+                    if buf:
+                        sf.write("".join(buf).encode("utf-8", errors="replace"))
+                        buf.clear()
+                    sf.write(ws_close_bytes)
+                finally:
+                    try:
+                        sf.close()
+                    except Exception:
+                        pass
+
+            if not sheet_names:
+                empty_hdr = (
+                    '<row r="1"><c r="A1" t="inlineStr"><is><t>안내</t></is></c></row>'
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>테이블이 없습니다.</t></is></c></row>'
+                ).encode("utf-8")
+                sf = _open_sheet("empty", empty_hdr)
+                _close_sheet(sf)
+
+            n_sheets = len(sheet_names)
+            overrides = "".join(
+                f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+                f'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                for i in range(1, n_sheets + 1)
+            )
+            content_types = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                f"{overrides}</Types>"
+            ).encode("utf-8")
+
+            sheet_rels = "".join(
+                f'<Relationship Id="rId{i}" '
+                f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                f'Target="worksheets/sheet{i}.xml"/>'
+                for i in range(1, n_sheets + 1)
+            )
+            wb_rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f"{sheet_rels}"
+                f'<Relationship Id="rId{n_sheets + 1}" '
+                f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+                f'Target="styles.xml"/></Relationships>'
+            ).encode("utf-8")
+
+            sheet_tags = "".join(
+                f'<sheet name="{html.escape(name, quote=True)}" sheetId="{i}" r:id="rId{i}"/>'
+                for i, name in enumerate(sheet_names, start=1)
+            )
+            wb_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                f"<sheets>{sheet_tags}</sheets></workbook>"
+            ).encode("utf-8")
+
+            zf.writestr("[Content_Types].xml", content_types)
+            zf.writestr("_rels/.rels", _OOXML_RELS_XML)
+            zf.writestr("xl/styles.xml", _OOXML_STYLES_XML)
+            zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+            zf.writestr("xl/workbook.xml", wb_xml)
+
         return output.getvalue()
     except Exception:
         if conn_is_pg:
@@ -2400,11 +2647,6 @@ def export_db_to_excel(raise_on_error: bool = False):
             raise
         return None
     finally:
-        if wb is not None:
-            try:
-                wb.close()
-            except Exception:
-                pass
         try:
             conn.close()
         except Exception:
@@ -2835,13 +3077,24 @@ def _attach_occurrence_rank(
 
     if has_id and (has_reg_col or reg_name) and (has_date_col or reg_date):
         cutoffs = get_addendum_cutoffs()
-        is_add_list = []
-        for _, r in out.iterrows():
-            rn = r["regulation_name"] if has_reg_col else reg_name
-            rd = r[date_col] if has_date_col else reg_date
-            cid = cutoffs.get((rn, rd))
-            is_add_list.append(bool(cid is not None and int(r["id"]) >= cid))
-        out["is_addendum"] = is_add_list
+        if not has_reg_col and not has_date_col:
+            cid = cutoffs.get((reg_name, reg_date))
+            out["is_addendum"] = (out["id"].astype(int) >= cid) if cid is not None else False
+        elif has_reg_col and has_date_col:
+            out["is_addendum"] = [
+                bool((cid := cutoffs.get((rn, rd))) is not None and int(rid) >= cid)
+                for rid, rn, rd in zip(out["id"], out["regulation_name"], out[date_col])
+            ]
+        elif has_date_col:
+            out["is_addendum"] = [
+                bool((cid := cutoffs.get((reg_name, rd))) is not None and int(rid) >= cid)
+                for rid, rd in zip(out["id"], out[date_col])
+            ]
+        else:
+            out["is_addendum"] = [
+                bool((cid := cutoffs.get((rn, reg_date))) is not None and int(rid) >= cid)
+                for rid, rn in zip(out["id"], out["regulation_name"])
+            ]
 
         # 본칙은 occ_idx = 0, 부칙은 동일 (규정, 일자, 조항) 내 등장 순번 1, 2, ...
         out["occ_idx"] = 0
@@ -2946,10 +3199,12 @@ def get_revision_diff(
 
     def _build_clause_map(sub_df: pd.DataFrame) -> dict:
         cmap = {}
-        for _, r in sub_df.iterrows():
-            k = (r["ref_no"], int(r["occ_idx"]))
-            t_val = r["article_title"] or ""
-            c_val = repair_hwp_garbled_text(r["content"] or "")
+        for ref_no, occ_idx, art_title, content in zip(
+            sub_df["ref_no"], sub_df["occ_idx"], sub_df["article_title"], sub_df["content"]
+        ):
+            k = (ref_no, int(occ_idx))
+            t_val = art_title or ""
+            c_val = repair_hwp_garbled_text(content or "")
             if k in cmap:
                 prev_t, prev_c = cmap[k]
                 cmap[k] = (prev_t or t_val, f"{prev_c}\n{c_val}".strip())
@@ -5773,7 +6028,7 @@ def get_menu10_formal_report():
         return None
     conn = get_connection()
     try:
-        return run_phase3_formal_suite(conn)
+        return run_phase3_formal_suite(conn, use_manifest_cache=True)
     finally:
         conn.close()
 

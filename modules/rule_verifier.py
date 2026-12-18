@@ -27,6 +27,7 @@ import re
 import unicodedata
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, asdict
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import pandas as pd
@@ -115,11 +116,15 @@ _CHAIN_ALLOW_RE = re.compile(
 )
 
 
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=65536)
 def to_arabic_ref(ref_no: str) -> str:
     """'제20조의2제①항제1호가목' -> '제20조의2제1항제1호가목' (공백 제거·항 아라비아 통일)."""
     if not ref_no:
         return ""
-    s = re.sub(r"\s+", "", repair_hwp_garbled_text(str(ref_no)))
+    s = _WHITESPACE_RE.sub("", repair_hwp_garbled_text(str(ref_no)))
     return _ARABIC_HANG_RE.sub(lambda m: f"제{CIRCLED_TO_ARABIC.get(m.group(1), m.group(1))}항", s)
 
 

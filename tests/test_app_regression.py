@@ -173,20 +173,79 @@ class TestAppMenuRegression(unittest.TestCase):
 
         self.assertIsInstance(xlsx_bytes, bytes)
         self.assertGreater(len(xlsx_bytes), 0)
-        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True)
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=False)
+            try:
+                self.assertEqual(
+                    wb.sheetnames,
+                    ["custom_no_pk", "empty_table", "krx_regulation_catalog", "krx_revision_metadata"],
+                )
+                cat_rows = list(wb["krx_regulation_catalog"].iter_rows(values_only=True))
+                self.assertEqual(cat_rows, [("obookid", "title"), ("1", "A규정"), ("2", "B규정")])
+                rev_rows = list(wb["krx_revision_metadata"].iter_rows(values_only=True))
+                self.assertEqual(rev_rows, [("bookid", "revcha"), ("10", 1), ("20", 2)])
+                empty_rows = list(wb["empty_table"].iter_rows(values_only=True))
+                self.assertEqual(empty_rows, [("id", "name")])
+            finally:
+                wb.close()
+        self.assertEqual([w for w in caught if "openpyxl" in (w.filename or "")], [])
+
+        # OOXML 특수문자/공백/희소 NULL/날짜/행 분할/대소문자 시트명 중복 검증
+        class _FakePgCursor:
+            def __init__(self):
+                self.description = None
+                self._rows = []
+
+            def execute(self, sql):
+                if "information_schema.tables" in sql:
+                    self._rows = [("mixed_types",)]
+                elif "LIMIT 0" in sql:
+                    self.description = [(c,) for c in ("id", "txt", "flag", "num", "dt")]
+                    self._rows = []
+                else:
+                    self._rows = [
+                        (1, "  A & B <C>\r\n줄2  ", True, None, dt_utc),
+                        (2, None, False, 3.5, datetime.date(2026, 12, 18)),
+                        (3, "끝", None, float("nan"), None),
+                    ]
+
+            def fetchall(self):
+                r, self._rows = self._rows, []
+                return r
+
+            def fetchmany(self, n):
+                chunk, self._rows = self._rows[:n], self._rows[n:]
+                return chunk
+
+        class _FakePgConn:
+            def cursor(self):
+                return _FakePgCursor()
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(a, "get_connection", side_effect=_FakePgConn),
+            mock.patch.object(a, "_EXCEL_MAX_DATA_ROWS", 2),
+        ):
+            pg_xlsx = a.export_db_to_excel(raise_on_error=True)
+
+        wb_pg = openpyxl.load_workbook(io.BytesIO(pg_xlsx), read_only=False)
         try:
-            self.assertEqual(
-                wb.sheetnames,
-                ["custom_no_pk", "empty_table", "krx_regulation_catalog", "krx_revision_metadata"],
-            )
-            cat_rows = list(wb["krx_regulation_catalog"].iter_rows(values_only=True))
-            self.assertEqual(cat_rows, [("obookid", "title"), ("1", "A규정"), ("2", "B규정")])
-            rev_rows = list(wb["krx_revision_metadata"].iter_rows(values_only=True))
-            self.assertEqual(rev_rows, [("bookid", "revcha"), ("10", 1), ("20", 2)])
-            empty_rows = list(wb["empty_table"].iter_rows(values_only=True))
-            self.assertEqual(empty_rows, [("id", "name")])
+            self.assertEqual(wb_pg.sheetnames, ["mixed_types", "mixed_types_2"])
+            r1 = list(wb_pg["mixed_types"].iter_rows(values_only=True))
+            self.assertEqual(r1[0], ("id", "txt", "flag", "num", "dt"))
+            self.assertEqual(r1[1], (1, "  A & B <C>\n줄2  ", True, None, datetime.datetime(2026, 12, 18, 9, 0)))
+            self.assertEqual(r1[2], (2, None, False, 3.5, datetime.datetime(2026, 12, 18, 0, 0)))
+            r2 = list(wb_pg["mixed_types_2"].iter_rows(values_only=True))
+            self.assertEqual(r2, [("id", "txt", "flag", "num", "dt"), (3, "끝", None, None, None)])
         finally:
-            wb.close()
+            wb_pg.close()
 
 
 if __name__ == "__main__":
