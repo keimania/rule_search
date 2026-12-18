@@ -36,6 +36,11 @@ class TestAppMenuRegression(unittest.TestCase):
         self.assertEqual(a.to_arabic_hang("제2조제㉕항"), "제2조제25항")
         self.assertEqual(a.format_date_kr("20260914"), "2026-09-14")
         self.assertTrue(a.is_deleted_clause("삭제", "제34조의2 삭제 <2026. 9. 9.>"))
+        self.assertEqual(a.get_parent_clause_refs("제2조제④항제3호"), ["제2조제4항", "제2조"])
+        self.assertEqual(a.get_parent_clause_refs("제5조제①항제3호가목"), ["제5조제1항제3호", "제5조제1항", "제5조"])
+        self.assertEqual(a.get_parent_clause_refs("제2조제4항제2호의2"), ["제2조제4항", "제2조"])
+        self.assertEqual(a.get_parent_clause_refs("제20조의2"), [])
+        self.assertIn("제7조제1항 제2호라목", a.get_hang_variants("제7조제①항제2호라목"))
 
     def test_menu1_through_menu8_queries(self):
         a = self.app

@@ -269,6 +269,17 @@ def extract_base_article(ref_no: str) -> str:
     m = re.match(r'^(제\d+조(?:의\d+)?)', ref_no.strip())
     return m.group(1) if m else ref_no.strip()
 
+def get_parent_clause_refs(ref_no: str) -> list:
+    """'제2조제④항제3호' -> ['제2조제4항', '제2조']처럼 가까운 순으로 상위 조항 목록 반환."""
+    if not ref_no:
+        return []
+    ar = to_arabic_hang(re.sub(r"\s+", "", normalize_article_query(str(ref_no))))
+    parts = re.findall(r'제\d+조(?:의\d+)?|제?\d+항|제?\d+호(?:의\d+)?|[가-하]목', ar)
+    if len(parts) <= 1 or "".join(parts) != ar:
+        base = extract_base_article(ar)
+        return [base] if (base and base != ar) else []
+    return ["".join(parts[:i]) for i in range(len(parts) - 1, 0, -1)]
+
 def natural_ref_sort_key(ref_no: str) -> tuple:
     """법령 조항을 자연 순서(제1조 -> 제2조 -> 제2조의2 -> 제10조, 제1호 -> 제2호 -> 제10호)로 정렬하기 위한 키"""
     if not ref_no:
@@ -788,6 +799,10 @@ def get_hang_variants(text: str) -> list:
         m = re.search(rf"(제\d+조(?:의\d+)?)(제?[{_CIRCLED_CHARS}\d]+항.*)", nospace)
         if m:
             expanded.append(f"{m.group(1)} {m.group(2)}")
+        if item == ar:
+            m_ho = re.sub(r"(항)(제\d+호)", r"\1 \2", nospace)
+            if m_ho != nospace:
+                expanded.append(m_ho)
 
     for item in list(expanded):
         if re.match(rf"^제([{_CIRCLED_CHARS}\d]+항)$", item):
@@ -3961,6 +3976,9 @@ def _apply_pending_navigation(reg_names: list):
                     "art": art,
                     "latest": st.session_state.get("m7_latest", True),
                 }
+                st.session_state["m7_int_page"] = 1
+                st.session_state["m7_part_page"] = 1
+                st.session_state["m7_ext_page"] = 1
                 st.session_state["m7_preview_idx"] = None
     elif mkey == "8":
         if kw is not None:
@@ -4840,7 +4858,8 @@ def _render_menu3(reg_names: list, default_reg_index: int):
                             _navigate_to("4", reg=a_reg, art=extract_base_article(row["조항"]), auto_run=True)
                     with rc3:
                         if st.button("🔗 역참조", key=f"m3_r_{idx}", width="stretch"):
-                            _navigate_to("7", reg=a_reg, art=extract_base_article(row["조항"]), auto_run=True)
+                            target_ref = to_arabic_hang(normalize_article_query(str(row["조항"]))) or extract_base_article(row["조항"])
+                            _navigate_to("7", reg=a_reg, art=target_ref, auto_run=True)
                     body_md = highlight_terms(str(row["내용"]), filter_terms, "red") if filter_terms else str(row["내용"])
                     st.markdown(body_md)
     with tab_table:
@@ -5375,13 +5394,31 @@ def _render_menu7(reg_names: list, default_reg_index: int):
 
     st.markdown("---")
 
-    # 본칙 전용 필터 + 요약 메트릭 + 엑셀 다운로드
+    # 본칙 전용 필터 + 상위 범위 확장 버튼 + 요약 메트릭 + 엑셀 다운로드
     st.markdown(f"### 🔗 [{clean_art}] 인용 및 역참조 분석 결과")
+    parent_refs = get_parent_clause_refs(clean_art)
+    if parent_refs:
+        exp_widths = [1.7] + [1.2] * len(parent_refs) + [max(0.5, 5.2 - 1.2 * len(parent_refs))]
+        exp_cols = st.columns(exp_widths, vertical_alignment="center")
+        with exp_cols[0]:
+            st.caption("⬆️ **상위 범위로 넓히기**")
+        for p_idx, p_ref in enumerate(parent_refs):
+            lbl = f"⬆️ {p_ref} 전체" if p_idx == len(parent_refs) - 1 else f"⬆️ {p_ref}"
+            with exp_cols[p_idx + 1]:
+                if st.button(lbl, key=f"m7_expand_{p_idx}", width="stretch"):
+                    _navigate_to("7", reg=a_reg, art=p_ref, auto_run=True)
     main_only_m7 = st.checkbox("📘 본칙 조항에서의 인용만 보기 (부칙 인용 제외)", value=False, key="m7_main_only")
 
     results_internal = [x for x in raw_internal if not x.get("is_addendum")] if main_only_m7 else raw_internal
     results_partner = [x for x in raw_partner if not x.get("is_addendum")] if main_only_m7 else raw_partner
     results_external = [x for x in raw_external if not x.get("is_addendum")] if main_only_m7 else raw_external
+
+    if parent_refs and (len(results_internal) + len(results_partner) + len(results_external) == 0):
+        st.info(
+            f"ℹ️ **{clean_art}**을(를) 직접 지정한 역참조가 없습니다. "
+            "상위 포괄 인용(`각 호`, `같은 항` 등)이나 하위 열거·범위 인용(`제1호부터 제4호까지`)을 확인하려면 "
+            "위의 **상위 범위로 넓히기** 버튼을 눌러 조회하세요."
+        )
 
     mc1, mc2, mc3, mc4 = st.columns(4)
     mc1.metric("🏠 내부 참조", f"{len(results_internal):,}건")
