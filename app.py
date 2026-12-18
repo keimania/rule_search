@@ -6,8 +6,12 @@ import os
 import re
 import io
 import sys
+import datetime
+import decimal
 import difflib
 import html
+import json
+import math
 from pathlib import Path
 import unicodedata
 import urllib.parse
@@ -419,12 +423,72 @@ def parse_search_query(query_str: str):
     return or_groups, not_terms
 
 _ILLEGAL_XML_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_EXCEL_MAX_CELL_CHARS = 32767
+_EXCEL_MAX_DATA_ROWS = 1048575
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    _KST = _ZoneInfo("Asia/Seoul")
+except Exception:
+    _KST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def _clean_excel_text(text: str) -> str:
+    cleaned = _ILLEGAL_XML_RE.sub("", text.translate(_HWP_GARBLED_CHAR_MAP))
+    if len(cleaned) > _EXCEL_MAX_CELL_CHARS:
+        return cleaned[:_EXCEL_MAX_CELL_CHARS]
+    return cleaned
+
+
+def _sanitize_excel_cell(val):
+    """단일 셀 값을 openpyxl이 안전하게 기록할 수 있는 형태로 변환."""
+    if val is None or val is pd.NaT or val is pd.NA:
+        return None
+    if isinstance(val, str):
+        return _clean_excel_text(val)
+    if isinstance(val, (bool, int)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, datetime.datetime):
+        if val.tzinfo is not None:
+            return val.astimezone(_KST).replace(tzinfo=None)
+        return val
+    if isinstance(val, (datetime.date, datetime.time)):
+        return val.replace(tzinfo=None) if getattr(val, "tzinfo", None) is not None else val
+    if isinstance(val, decimal.Decimal):
+        return val if val.is_finite() else None
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return _clean_excel_text(bytes(val).decode("utf-8", errors="replace"))
+    if isinstance(val, (dict, list, tuple, set)):
+        return _clean_excel_text(json.dumps(val, ensure_ascii=False, default=str))
+    return _clean_excel_text(str(val))
+
+
+def _make_unique_sheet_name(raw_name: str, used_lower: set, suffix: str = "") -> str:
+    """엑셀 시트명 제약(금지문자, 앞뒤 따옴표, 31자, 대소문자 무시 중복)을 만족하도록 정규화."""
+    base = re.sub(r'[:\\/*?\[\]]', '_', str(raw_name or "")).strip("'") or "Sheet"
+    max_base = max(1, 31 - len(suffix))
+    candidate = f"{base[:max_base].rstrip(chr(39)) or 'Sheet'}{suffix}"[:31]
+    if candidate.lower() not in used_lower:
+        used_lower.add(candidate.lower())
+        return candidate
+    idx = 2
+    while True:
+        tag = f"{suffix}_{idx}" if suffix else f"_{idx}"
+        max_len = max(1, 31 - len(tag))
+        alt = f"{base[:max_len].rstrip(chr(39)) or 'Sheet'}{tag}"[:31]
+        if alt.lower() not in used_lower:
+            used_lower.add(alt.lower())
+            return alt
+        idx += 1
+
 
 def _sanitize_df_for_excel(df: pd.DataFrame) -> pd.DataFrame:
     """
     openpyxl 엑셀 내보내기 안전화:
     - PostgreSQL TIMESTAMPTZ 등 타임존 포함 datetime 컬럼의 타임존 제거 (ValueError 방지)
-    - HWP 파싱 잔여 제어문자(IllegalCharacterError) 제거
+    - HWP 파싱 잔여 제어문자(IllegalCharacterError) 제거 및 32,767자 상한 적용
+    - pandas 2.x object 및 pandas 3.x StringDtype 모두 지원
     """
     if df is None or df.empty:
         return pd.DataFrame()
@@ -432,15 +496,9 @@ def _sanitize_df_for_excel(df: pd.DataFrame) -> pd.DataFrame:
     for col in out.columns:
         dtype = out[col].dtype
         if isinstance(dtype, pd.DatetimeTZDtype):
-            out[col] = out[col].dt.tz_convert("Asia/Seoul").dt.tz_localize(None)
-        elif dtype == object:
-            def _clean_cell(val):
-                if isinstance(val, str):
-                    return _ILLEGAL_XML_RE.sub("", repair_hwp_garbled_text(val))
-                if hasattr(val, "tzinfo") and getattr(val, "tzinfo", None) is not None:
-                    return val.replace(tzinfo=None)
-                return val
-            out[col] = out[col].map(_clean_cell)
+            out[col] = out[col].dt.tz_convert(_KST).dt.tz_localize(None)
+        elif dtype == object or pd.api.types.is_string_dtype(dtype):
+            out[col] = out[col].map(_sanitize_excel_cell)
     return out
 
 def _write_formatted_sheet(writer, df: pd.DataFrame, sheet_name: str):
@@ -2259,36 +2317,98 @@ def load_files():
     
     return count, skipped
 
-def export_db_to_excel():
-    """전체 DB를 엑셀(.xlsx)로 백업 (PostgreSQL TIMESTAMPTZ 타임존 제거 및 제어문자 정제 포함)"""
+def export_db_to_excel(raise_on_error: bool = False):
+    """전체 DB를 엑셀(.xlsx)로 스트리밍 백업 (write_only 모드로 메모리 절감, id 없는 테이블·TIMESTAMPTZ·제어문자 안전 처리)."""
+    import openpyxl
+
     conn = get_connection()
+    conn_is_pg = not isinstance(conn, sqlite3.Connection)
+    wb = None
     try:
         cursor = conn.cursor()
-        if is_postgres():
-            cursor.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';")
-            tables = cursor.fetchall()
+        if conn_is_pg:
+            cursor.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema='public' AND table_type='BASE TABLE' "
+                "ORDER BY table_name;"
+            )
         else:
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-            tables = cursor.fetchall()
+            cursor.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name;"
+            )
+        tables = [row[0] for row in cursor.fetchall() if row and row[0]]
+
+        wb = openpyxl.Workbook(write_only=True)
+        used_sheet_names = set()
+        has_sheet = False
+
+        for t_name in tables:
+            if t_name.startswith("sqlite_"):
+                continue
+            t_quoted = t_name.replace('"', '""')
+
+            # id 컬럼이 없는 테이블(krx_regulation_catalog, krx_revision_metadata 등)에서도 안전하게 정렬 키 선택
+            cursor.execute(f'SELECT * FROM "{t_quoted}" LIMIT 0')
+            col_names = [desc[0] for desc in (cursor.description or [])]
+            order_col = next((c for c in ("id", "bookid", "obookid") if c in col_names), None)
+            if order_col:
+                order_quoted = order_col.replace('"', '""')
+                cursor.execute(f'SELECT * FROM "{t_quoted}" ORDER BY "{order_quoted}"')
+            else:
+                cursor.execute(f'SELECT * FROM "{t_quoted}"')
+
+            header_row = [_sanitize_excel_cell(c) for c in col_names]
+            part_idx = 1
+            ws = wb.create_sheet(title=_make_unique_sheet_name(t_name, used_sheet_names))
+            ws.append(header_row)
+            rows_in_sheet = 0
+
+            while True:
+                batch = cursor.fetchmany(5000)
+                if not batch:
+                    break
+                for row in batch:
+                    if rows_in_sheet >= _EXCEL_MAX_DATA_ROWS:
+                        part_idx += 1
+                        ws = wb.create_sheet(
+                            title=_make_unique_sheet_name(t_name, used_sheet_names, suffix=f"_{part_idx}")
+                        )
+                        ws.append(header_row)
+                        rows_in_sheet = 0
+                    ws.append([_sanitize_excel_cell(v) for v in row])
+                    rows_in_sheet += 1
+
+            has_sheet = True
+
+        if not has_sheet:
+            ws = wb.create_sheet(title="empty")
+            ws.append(["안내"])
+            ws.append(["테이블이 없습니다."])
 
         output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            has_sheet = False
-            for table_name in tables:
-                t_name = table_name[0]
-                if t_name == 'sqlite_sequence':
-                    continue
-                df = pd.read_sql(f'SELECT * FROM "{t_name}" ORDER BY id', conn)
-                clean_df = _sanitize_df_for_excel(df)
-                clean_df.to_excel(writer, sheet_name=t_name[:31], index=False)
-                has_sheet = True
-            if not has_sheet:
-                pd.DataFrame([{"안내": "테이블이 없습니다."}]).to_excel(writer, sheet_name="empty", index=False)
+        wb.save(output)
         return output.getvalue()
     except Exception:
+        if conn_is_pg:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        if raise_on_error:
+            raise
         return None
     finally:
-        conn.close()
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 # =========================================================
@@ -4088,18 +4208,24 @@ def _render_sidebar(db_stats: dict, reg_names: list):
             # --- (6) 데이터 백업 및 내보내기 ---
             st.markdown("**(6) 데이터 백업 및 내보내기**")
             if st.button("📥 DB 전체 엑셀 다운로드 준비"):
-                with st.spinner("엑셀 파일 생성 중... (데이터 양에 따라 수 초 소요될 수 있습니다)"):
-                    if is_postgres() or os.path.exists(DB_FILE):
-                        excel_data = export_db_to_excel()
-                        if excel_data:
-                            st.download_button(
-                                label="💾 전체 백업 엑셀 다운로드",
-                                data=excel_data,
-                                file_name="regulation_db_dump.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            )
+                if is_postgres() or os.path.exists(DB_FILE):
+                    with st.spinner("엑셀 파일 생성 중... (데이터 양에 따라 수 초~수십 초 소요될 수 있습니다)"):
+                        try:
+                            excel_data = export_db_to_excel(raise_on_error=True)
+                        except Exception as exc:
+                            st.error(f"엑셀 백업 생성 중 오류가 발생했습니다: {exc}")
                         else:
-                            st.error("엑셀 백업 생성 중 오류가 발생했습니다.")
+                            if excel_data:
+                                st.download_button(
+                                    label="💾 전체 백업 엑셀 다운로드",
+                                    data=excel_data,
+                                    file_name="regulation_db_dump.xlsx",
+                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                )
+                            else:
+                                st.error("엑셀 백업 생성 중 오류가 발생했습니다.")
+                else:
+                    st.warning("백업할 데이터베이스가 없습니다.")
 
     return menu
 

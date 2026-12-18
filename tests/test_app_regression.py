@@ -6,10 +6,15 @@
   오류 없이 정상 결과를 반환하는지 검증합니다.
 """
 
+import datetime
+import io
 import os
+import sqlite3
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -117,6 +122,71 @@ class TestAppMenuRegression(unittest.TestCase):
         self.assertTrue(m10["lean4"]["all_verified"])
         xlsx_m10 = a.export_formal_report_to_excel(m10)
         self.assertGreater(len(xlsx_m10), 5000)
+
+    def test_export_db_to_excel_handles_no_id_sqlite_stat_and_types(self):
+        import openpyxl
+        import pandas as pd
+
+        a = self.app
+        # _sanitize_df_for_excel: StringDtype, 제어문자, 32,767자 상한, TIMESTAMPTZ
+        long_txt = "가" * 40000
+        df = pd.DataFrame({
+            "txt": pd.Series(["정상\x00문자", None, long_txt], dtype="string"),
+            "ts": pd.to_datetime(["2026-12-18T00:00:00Z", None, "2026-12-18T01:30:00Z"], utc=True),
+        })
+        clean = a._sanitize_df_for_excel(df)
+        self.assertEqual(clean.loc[0, "txt"], "정상문자")
+        self.assertEqual(len(clean.loc[2, "txt"]), 32767)
+        self.assertIsNone(clean["ts"].dt.tz)
+        self.assertEqual(clean.loc[0, "ts"].hour, 9)  # UTC -> KST
+
+        # _sanitize_excel_cell: tz-aware datetime, NaN/Inf, dict, bytes
+        dt_utc = datetime.datetime(2026, 12, 18, 0, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(a._sanitize_excel_cell(dt_utc), datetime.datetime(2026, 12, 18, 9, 0))
+        self.assertIsNone(a._sanitize_excel_cell(float("nan")))
+        self.assertIsNone(a._sanitize_excel_cell(float("inf")))
+        self.assertEqual(a._sanitize_excel_cell({"k": "v\x01"}), '{"k": "v\\u0001"}')
+        self.assertEqual(a._sanitize_excel_cell(b"abc\x02"), "abc")
+
+        # 임시 SQLite DB: id 없는 테이블(krx_regulation_catalog, krx_revision_metadata, 임의 테이블),
+        # 빈 테이블, sqlite_stat1 포함(ANALYZE), 행 분할 경계 검증
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "backup_test.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE krx_regulation_catalog (obookid TEXT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO krx_regulation_catalog VALUES ('2', 'B\x07규정'), ('1', 'A규정')")
+            conn.execute("CREATE TABLE krx_revision_metadata (bookid TEXT PRIMARY KEY, revcha INT)")
+            conn.execute("INSERT INTO krx_revision_metadata VALUES ('20', 2), ('10', 1)")
+            conn.execute("CREATE TABLE custom_no_pk (code TEXT, note TEXT)")
+            conn.execute("INSERT INTO custom_no_pk VALUES ('x', 'y')")
+            conn.execute("CREATE TABLE empty_table (id INTEGER PRIMARY KEY, name TEXT)")
+            conn.execute("CREATE INDEX idx_custom ON custom_no_pk(code)")
+            conn.commit()
+            conn.execute("ANALYZE;")  # sqlite_stat1 생성
+            conn.close()
+
+            with (
+                mock.patch.object(a, "get_connection", side_effect=lambda: sqlite3.connect(db_path)),
+                mock.patch.object(a, "is_postgres", return_value=True),  # fallback 시에도 실제 sqlite3 커넥션 감지
+            ):
+                xlsx_bytes = a.export_db_to_excel(raise_on_error=True)
+
+        self.assertIsInstance(xlsx_bytes, bytes)
+        self.assertGreater(len(xlsx_bytes), 0)
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True)
+        try:
+            self.assertEqual(
+                wb.sheetnames,
+                ["custom_no_pk", "empty_table", "krx_regulation_catalog", "krx_revision_metadata"],
+            )
+            cat_rows = list(wb["krx_regulation_catalog"].iter_rows(values_only=True))
+            self.assertEqual(cat_rows, [("obookid", "title"), ("1", "A규정"), ("2", "B규정")])
+            rev_rows = list(wb["krx_revision_metadata"].iter_rows(values_only=True))
+            self.assertEqual(rev_rows, [("bookid", "revcha"), ("10", 1), ("20", 2)])
+            empty_rows = list(wb["empty_table"].iter_rows(values_only=True))
+            self.assertEqual(empty_rows, [("id", "name")])
+        finally:
+            wb.close()
 
 
 if __name__ == "__main__":
